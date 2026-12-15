@@ -1,4 +1,22 @@
-# MTT V4 架构与接口
+# MTT V5 架构与接口
+
+## V5 增强接口
+
+- `ComputeConfig(api_provider=ApiProviderConfig(...), enable_api_calibration=False, enable_api_stroke_refiner=False)`。统一读 `config.api`，未给嵌套配置则使用 V4 三个扁平字段。独立开关控制标定与精判；原教练开关保持 API / hybrid 模式语义。网页在 `with api_key_scope(password):` 内执行分析或预览。只有 HTTP 层读取 `provider.get_key()`。不得记录原始请求、异常内容、密钥或图像。
+- `api_calibration.chat_completion(provider, messages) -> str` 供三个入口共享。错误抛出只含安全摘要的 `ApiError`，不支持图像抛出其子类 `VisionUnsupported`。`calibrate_scene(video_path, frame_span, config, *, scene_id=1, anchor_frame=None) -> ApiCalibrationResult` 接收 ComputeConfig，显式调用即标定，由流水线判断开关。每个选中机位最多发送三帧。成功时 court.source 为 api_vision，anchor.image 为画好台桌、球网和编号的 BGR 图，anchor.handedness 为编号到持拍手，失败时 reason 供显示。用户指定台面优先，预览 API 结果可复用。
+- `taxonomy.classify_strokes(sequence, strokes, metrics, *, court=None, ball=None, first_impact=None)` 在片内时间轴原地补全每拍，first_impact 是该回合所有球员最早触球帧。特征写入 Stroke.technique_features，comparison.technique_advice(code) 返回中文建议。细类使用 models.TECHNIQUES，保留粗类。API 精判使用原片帧号和对应球员 ROI，结果更新技术、依据、来源、建议，异常保留本地判定。
+
+### 标定、身份与回退
+
+1. 优先复用对应机位的 API 预览。手动设置台框或网线时沿用本地校正。自动标定在最靠近代表帧的保留片段内选 2～3 帧，一次请求返回 `frames` 数组。每帧携带原片 `frame_index`、归一化台框或四角、网柱顶点、视角、球员和置信度。坐标越界、框退化或多帧缺乏共识时回退本地。台网和相近球员框按中位数融合，快速移动时保留锚点位置。
+2. `CourtGeometry.camera_view` 保留斜视信息，`orientation` 映射到已有站位主轴。姿态关联和追球共用当前机位的几何。主锚点用于双向追踪，其他机位用本地框筛选对打者并依靠外观延续身份。持拍手未知时使用腕部活动量。标定图、衣着直方图和原始响应不进入报告。
+3. 已知文本模型跳过发图。若标定接口拒绝图片，流水线仅在当前任务中将后续机位和精判切换为非视觉模式。超时、无效响应或缺少密钥保留本地结果，安全提示进入 warnings。
+
+### 逐拍细分
+
+切段内先校核触球、计算指标，再按原片回合确定参与分拍的球员中谁先击球。规则综合腕速、挥拍仰角、引拍高度、台内外、球路和发球准备。正反手各 6 类，加削球、挡球、放高球共 15 类，另有 unknown 和 other。分类编码与中文名由 `TECHNIQUES` 统一维护，`technique_confidence` 为规则或模型评分。
+
+回写原片帧号后，`api_stroke_classifier.refine_strokes` 按时间给所选球员的拍次编号。每批最多 5 拍视觉三联图或 32 拍文本特征。按 ID 校验技术、置信度、依据和建议，重复编号、无效细类和正反手冲突只影响对应拍次。API 不修改粗类、触球时刻或 DTW 对比。教练在精判之后读取结构化摘要。视频使用英文缩写，报告按球员汇总细类分布，CSV 逐拍附带所在机位的标定来源。
 
 ## V4 时间轴与模块契约
 

@@ -48,6 +48,9 @@ def _speed(xy, fps):
 
 
 def active_side(sequence):
+    if len(sequence.frames) < 2 or not np.isfinite(sequence.fps) or sequence.fps <= 0:
+        return "right"
+
     def activity(side):
         speed = _speed(_track(sequence, side), sequence.fps)
         return np.sum(np.minimum(speed, 4) ** 2)
@@ -160,20 +163,27 @@ def segment_strokes(sequence: PoseSequence, config: SegmentationConfig | None = 
 
 def refine_impacts(sequences, strokes_by_player, track):
     """按球腕距离分配折点，每个折点和每一拍最多匹配一次。"""
-    points = {p.frame_index: p for p in track.points if not p.predicted}
+    if track is None:
+        return []
+    points = {p.frame_index: p for p in track.points if not p.predicted and np.isfinite((p.x, p.y)).all()}
     candidates = []
     for number, strokes in strokes_by_player.items():
         seq = sequences[number]
         for n, stroke in enumerate(strokes):
+            if stroke.active_side not in {"left", "right"}:
+                continue
             for i in track.turns:
-                if not stroke.start_frame < i < stroke.end_frame or i not in points:
+                if not (stroke.start_frame < i < stroke.end_frame and 0 < i < len(seq.frames) - 1
+                        and i in points):
                     continue
                 if abs(stroke.raw_impact_frame-i) > max(2, round(seq.fps * .18)):
                     continue
-                wrist = seq.frames[i].point(f"{stroke.active_side}_wrist")
-                if wrist:
-                    distance = np.hypot(wrist.x*seq.width-points[i].x, wrist.y*seq.height-points[i].y)
-                    if distance <= .11*min(seq.width, seq.height):
+                frame = seq.frames[i]
+                width, height = seq.width or frame.width, seq.height or frame.height
+                wrist = frame.point(f"{stroke.active_side}_wrist")
+                if wrist and width > 0 and height > 0:
+                    distance = np.hypot(wrist.x*width-points[i].x, wrist.y*height-points[i].y)
+                    if distance <= .11*min(width, height):
                         candidates.append((distance, i, number, n))
     swings = []
     for _, i, number, n in sorted(candidates):

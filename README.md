@@ -1,4 +1,4 @@
-# MTT V4 乒乓球动作分析
+# MTT V5 乒乓球动作分析
 
 MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛选球员，再用台网和人体动作约束球路。程序按持拍手分拍，结合球路校核击球时刻，输出逐拍指标、DTW 动作对比和中文建议。默认使用本地 CPU、已有姿态模型和无需权重的球检测器。建议固定侧面机位，让球台两端、网顶、全身和持拍手都清晰入镜。训练视频与参考视频尽量采用相同取景。
 
@@ -7,11 +7,11 @@ MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛�
 在项目根目录用 PowerShell 运行，现有环境为 Windows、Python 3.13、`.venv` 和 `requirements.lock.txt` 中的依赖。
 
 ```powershell
-.venv\Scripts\python -m mtt demo --out out_demo_v4
+.venv\Scripts\python -m mtt demo --out out_demo_v5
 .venv\Scripts\python -m streamlit run app.py
 ```
 
-打开 `out_demo_v4/report.html` 查看结果。演示生成 30 FPS、90 帧的双人对练 MP4，使用已知合成姿态，逐帧打乱输入次序后关联身份。球心由解码后的视频检测。1 号球员有正手、反手、正手三拍，2 号球员有反手、正手两拍。预期过网 6 次、弹台 6 次，触拍帧为 15、30、45、60、75。简笔人用于验证流程，真人检测准确率需用实拍视频另行评估。
+打开 `out_demo_v5/report.html` 查看结果。演示生成 30 FPS、90 帧的双人对练 MP4，使用已知合成姿态，逐帧打乱输入次序后关联身份。球心由解码后的视频检测。1 号球员有正手、反手、正手三拍，2 号球员有反手、正手两拍。预期过网 6 次、弹台 6 次，触拍帧为 15、30、45、60、75。简笔人用于验证流程，真人检测准确率需用实拍视频另行评估。
 
 网页默认只监听本机，地址通常为 `http://127.0.0.1:8501`。在侧栏选择计算模式、目标球员、球追踪、外观防串号和对比方式。分析后用“查看球员”和“逐拍复盘”切换结果，展开“球轨迹与过网高度”查看观测。演示始终离线，沿用选人和追踪开关。网页把原片、预览和结果保存到 `out/streamlit/<随机目录>/`。浏览器无法播放 WebM 时可下载 MP4。按 Ctrl+C 停止服务。
 
@@ -62,9 +62,9 @@ MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛�
 本机使用 CUDA 版 PyTorch、torchvision 和 Ultralytics。先运行上面的演示生成输入，再在项目根目录执行以下命令。换成实拍素材时只需替换输入路径。混合模式加 `--no-api-coach` 可以全程离线运行。
 
 ```powershell
-.venv\Scripts\python -m mtt analyze out_demo_v4\demo.mp4 --compute-mode hybrid --batch-size 16 --fp16 --pipeline --no-api-coach --out out/gpu16
-.venv\Scripts\python -m mtt analyze out_demo_v4\demo.mp4 --compute-mode gpu --batch-size 1 --fp16 --no-pipeline --out out/serial
-.venv\Scripts\python -m mtt analyze out_demo_v4\demo.mp4 --compute-mode cpu --out out/cpu
+.venv\Scripts\python -m mtt analyze out_demo_v5\demo.mp4 --compute-mode hybrid --batch-size 16 --fp16 --pipeline --no-api-coach --out out/gpu16
+.venv\Scripts\python -m mtt analyze out_demo_v5\demo.mp4 --compute-mode gpu --batch-size 1 --fp16 --no-pipeline --out out/serial
+.venv\Scripts\python -m mtt analyze out_demo_v5\demo.mp4 --compute-mode cpu --out out/cpu
 ```
 
 - GPU 和混合模式优先使用 `models/yolo11l-pose.pt`，缺失或无法加载时尝试 `models/yolo11m-pose.pt`。可用 `--gpu-weights` 覆盖。核对报告中的显卡、实际后端和回退原因。要严格验证 GPU 姿态推理可选 `gpu`。
@@ -103,7 +103,62 @@ YOLO 优先使用单类乒乓球检测模型，通用 COCO 的 sports ball 对�
 
 本地姿态模型路径为 `models/pose_landmarker_full.task`。GPU 对应包和权重为可选项。无权重的帧差球检测在 CPU 运行。可用 `--pose-device cpu` 明确指定姿态设备，Python 接口还支持更换 GPU 后端与球检测器。实际设备、回退原因和每名球员的点评来源保存在报告中。
 
-`api` 和 `hybrid` 在启用云端点评且环境变量可用时会发起请求，可能产生服务商费用。默认从进程环境变量 `OPENAI_API_KEY` 读取密钥。可用 `--api-key-env` 指定变量名，用 `--api-base-url` 指定可信的 HTTPS 服务根地址（含版本路径，如 `https://api.openai.com/v1`），用 `--api-model` 指定模型。只发送选中球员的逐拍数值、阶段误差与球路摘要，不上传原片、衣着特征、文件路径或完整骨架。密钥不写入代码和报告。缺少密钥、网络异常或响应无效时保留本地建议。仅本地使用时选 CPU 或加 `--no-api-coach`。
+## API 智能增强
+
+命令行默认关闭关键帧标定和技术精判。教练点评沿用旧行为，在 `api` 和 `hybrid` 模式下默认开启。三个开关可分别关闭。若只需本地分析，在上述模式下同时传入 `--no-api-calibrate --no-api-strokes --no-api-coach`。
+
+| 提供商 | Base URL | 默认模型 | 密钥环境变量 | 默认输入 |
+| --- | --- | --- | --- | --- |
+| `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` | `OPENAI_API_KEY` | 图片和文本 |
+| `deepseek` | `https://api.deepseek.com/v1` | `deepseek-chat` | `DEEPSEEK_API_KEY` | 仅文本 |
+| `custom` | 用 `--api-base-url` 填写 | 用 `--api-model` 填写 | `MTT_API_KEY` 或 `--api-key-env` 指定 | 按模型判断 |
+
+先在启动程序的环境中配置表中的变量，或在网页侧栏选择提供商后使用临时密码框。命令行只传环境变量名。自定义服务须兼容 OpenAI Chat Completions，填写可信 HTTPS 根地址，程序会追加 `/chat/completions`。切换服务时请核对目标地址和密钥所属的服务。
+
+```powershell
+# 只上传标定用的少量关键帧，之后本地追踪和分拍
+.venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode hybrid --api-provider openai --api-calibrate --no-api-coach --out out/court
+# 视觉标定、逐拍精判和教练点评
+.venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode hybrid --api-calibrate --api-strokes --api-coach --out out/vision
+# 本地标定，DeepSeek 只接收逐拍特征与球路摘要
+.venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode api --api-provider deepseek --api-strokes --api-coach --out out/text
+```
+
+- **标定**。每个有效机位选取 2～3 张打球画面，压缩并叠加坐标刻度。网页预览时可点“用 API 标定当前帧台桌与球员”，检查球台、球网和对打者编号。画面可能包含旁人。缺少密钥、不支持图像、超时或坐标无效时，程序继续使用本地检测和追踪。
+- **技术精判**。视觉模型接收引拍、击球、随挥的球员裁剪图与特征。文本模型仅接收结构化特征。接口拒绝图片时自动转文本，精判失败时保留本地结果。教练点评始终只发送结构化摘要。只想传数值时，可在 Python 中设置 `ApiProviderConfig(vision_capable=False)`。
+- **费用与隐私**。标定按机位抽样，逐拍精判的请求量随拍数增加。启用前请确认你有权分享相应画面和数据。程序不会上传整段视频，逐帧姿态与球路追踪在本机完成。实际费用取决于服务商。临时密钥仅在当前会话使用，不进入配置文件、日志或报告。
+
+## 15 类技术与判读
+
+| 类别 | 正手 | 反手 |
+| --- | --- | --- |
+| 攻球 | 正手攻球 `forehand_drive` | 反手快拨/快撕 `backhand_drive` |
+| 拉球 | 正手拉弧圈（前冲、加转）`forehand_loop` | 反手拉弧圈 `backhand_loop` |
+| 台内上手 | 正手挑打 `forehand_flick` | 反手拧拉 `backhand_flick` |
+| 快速发力 | 正手扣杀 `forehand_smash` | 反手弹击 `backhand_smash` |
+| 搓球 | 正手搓球（摆短、劈长）`forehand_push` | 反手搓球 `backhand_push` |
+| 发球 | 正手发球 `forehand_serve` | 反手发球 `backhand_serve` |
+
+另有削球 `chop`、防弧圈/挡球 `block`、放高球 `lob`。无法归类时保留 `unknown` 或 `other`。括号中的变化共用同一技术编码。
+
+本地规则综合台面位置、腕部轨迹、挥拍仰角、球路与回合顺序。二维投影无法稳定观测拍面和真实旋转。远台遮挡、缺球和运动模糊都可能造成误判。置信度用于选择需要复看的拍次，未经实拍数据校准。
+
+旧字段 `Stroke.label` 继续用于正反手模板对比。逐拍查看 `technique_zh`、`technique_confidence`、`technique_evidence` 和 `technique_advice`，`technique_source` 分别标记本地规则 `local_rules`、视觉精判 `api_vision` 或文本精判 `api_text`。球台标定来源单独记录在各机位的 `court.source`。
+
+网页在“API 智能增强”中选择“自动判断”“仅文本”或“支持图片”。手动校正台框或球网时优先使用本地校正。标定请求遭到图片能力拒绝后，同一次分析的后续机位改用本地标定。视觉精判每批最多 5 拍，文本精判每批最多 32 拍。
+
+Python 调用也可以单独启用精判。下面的配置从环境变量 `DEEPSEEK_API_KEY` 读取密钥。
+
+```python
+from mtt import ApiProviderConfig, ComputeConfig, analyze_video
+
+config = ComputeConfig(mode="hybrid", api_provider=ApiProviderConfig("deepseek"),
+                       enable_api_stroke_refiner=True, enable_api_coach=False)
+report = analyze_video("训练.mp4", "out/text", compute_config=config)
+for player in report.players:
+    for stroke in player.strokes:
+        print(player.player_id, stroke.impact_frame, stroke.technique_zh, stroke.technique_evidence)
+```
 
 ## 输出与解读
 

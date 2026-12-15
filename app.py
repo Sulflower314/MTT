@@ -11,15 +11,14 @@ import streamlit as st
 
 from mtt import video as video_tools
 from mtt.pipeline import analyze_video, demo
-from mtt.models import ClipConfig, ComputeConfig, FrameSpan
+from mtt.models import ApiProviderConfig, ClipConfig, ComputeConfig, FrameSpan, api_key_scope, skipped_idle_seconds
 from mtt.ball import TableConfig, ball_backend_names
 from mtt.tracker import preview_players
 from mtt.reporting import (
-    LABELS, clip_overview, comparison_details, export_frame, metric_table, overview,
-    rally_table, scene_table,
+    LABELS, clip_overview, comparison_details, court_source_label, export_frame, metric_table, overview,
+    rally_table, scene_table, technique_distribution_table, technique_name, technique_source_label,
 )
 from mtt.video import make_web_preview
-from mtt.models import skipped_idle_seconds
 
 CHOICES = {"自动匹配正反手": "auto", "内置正手攻": "forehand",
            "内置反手攻": "backhand", "上传参考视频": "video"}
@@ -113,9 +112,20 @@ def show_result(report, preview):
             first_frame = segment.start_frame if segment else scene.start_frame
             seek_frame = export_frame(timeline_report, first_frame, segment) or 0
         if indices:
-            i = st.selectbox("逐拍复盘", indices, format_func=lambda n: f"第 {n+1} 拍 · "
-                             f"{LABELS.get(report.strokes[n].label, report.strokes[n].label)}")
+            def shot_label(n):
+                stroke = report.strokes[n]
+                name = (LABELS.get(stroke.label, stroke.label)
+                        if stroke.technique == "unknown" else technique_name(stroke))
+                return f"第 {n+1} 拍 · {name}"
+
+            i = st.selectbox("逐拍复盘", indices, format_func=shot_label)
             stroke = report.strokes[i]
+            st.caption(f"{technique_name(stroke)} · {technique_source_label(stroke)}"
+                       f" · 置信度 {stroke.technique_confidence:.0%}")
+            if stroke.technique_evidence:
+                st.text(f"判定依据　{stroke.technique_evidence}")
+            if stroke.technique_advice:
+                st.text(f"技术建议　{stroke.technique_advice}")
             method = "球路触拍校核" if stroke.impact_source == "ball_contact" else "采用腕速峰值"
             st.caption(f"{method} · 腕峰帧 {stroke.raw_impact_frame} → 击球帧 {stroke.impact_frame}"
                        f" · 原片 {stroke.impact_frame/report.fps:.3f} 秒")
@@ -145,7 +155,10 @@ def show_result(report, preview):
         if "annotated_video" in files:
             st.download_button("下载标注视频", Path(files["annotated_video"]).read_bytes(),
                                "annotated.mp4", "video/mp4")
-    if report.metrics:
+    if indices:
+        st.markdown("**技术细类分布**")
+        st.dataframe(technique_distribution_table(report.strokes[i] for i in indices), hide_index=True)
+    if report.metrics or report.strokes:
         if "chart" in files:
             st.image(files["chart"], width="stretch")
         rows = metric_table(report, timeline_report)
@@ -315,7 +328,7 @@ def configure_court(config):
     return config, TableConfig(net_x, net_y, table_y)
 
 
-def _show_preview(source, result, clip, config, table, token, recommend):
+def _show_preview(source, result, clip, config, table, token, recommend, password):
     span = clip.frame_span(result.video)
     first, last, fps = span.start_frame, span.end_frame - 1, result.video.fps
     scenes = {s.scene_id: s for s in result.scenes}
@@ -368,10 +381,26 @@ def _show_preview(source, result, clip, config, table, token, recommend):
     if scene and scene.identity_ambiguous:
         st.warning(f"机位 {scene.scene_id} 的球员身份待确认，请核对预览编号。")
 
-    signature = (source, frame, state[scene_key], config, table)
+    scene_span = FrameSpan(scene.start_frame, scene.end_frame) if scene else span
+    preview_config = replace(config, enable_api_calibration=False, enable_api_stroke_refiner=False,
+                             enable_api_coach=False)
+    signature = (source, frame, state[scene_key], scene_span, preview_config, table)
+    manual = config.court_roi is not None or any(value is not None for value in vars(table).values())
+    request = st.button("用 API 标定当前帧台桌与球员", disabled=manual,
+                        help="清除手动台面与球网参数后可使用 API 标定。" if manual
+                        else "优先标定当前帧，可发送同机位的相邻帧校验。")
+    if request:
+        from mtt.api_calibration import calibrate_scene
+
+        with st.spinner("正在用 API 标定当前帧…"), api_key_scope(password):
+            calibration = calibrate_scene(source, scene_span, config, scene_id=state[scene_key], anchor_frame=frame)
+        if calibration.anchor is not None:
+            state.preview_cache = (signature, calibration.anchor, uuid4().hex)
+        else:
+            st.warning(calibration.reason or "API 未能标定当前帧。")
+
     cached = state.get("preview_cache")
     if cached is None or cached[0] != signature:
-        scene_span = FrameSpan(scene.start_frame, scene.end_frame) if scene else span
         try:
             with st.spinner("正在识别当前帧的台网与球员…"):
                 anchor = preview_players(source, frame_index=frame, scene_id=state[scene_key],
@@ -383,9 +412,15 @@ def _show_preview(source, result, clip, config, table, token, recommend):
     _, anchor, revision = cached
     image, ids, court = anchor
     st.image(image, channels="BGR", width="stretch")
-    st.caption(f"台网置信度 {court.confidence:.0%}")
+    st.caption(f"{court_source_label(court)} · 台网置信度 {court.confidence:.0%}")
+    if anchor.frame_index != frame:
+        st.caption(f"标注来自原片 {_timecode(anchor.frame_index / fps)} · 第 {anchor.frame_index} 帧")
     if court.table_bbox:
         st.caption("台面范围 " + ", ".join(str(round(n)) for n in court.table_bbox))
+    if anchor.handedness:
+        hands = {"left": "左手", "right": "右手", "unknown": "未知"}
+        st.caption("持拍手 · " + "、".join(f"{n} 号 {hands.get(hand, hand)}"
+                                        for n, hand in anchor.handedness.items()))
     chosen = st.multiselect("锁定当前帧球员编号（留空自动选人）", [str(n) for n in ids],
                             max_selections=config.max_players, key=f"players-{revision}")
     if not ids:
@@ -393,7 +428,7 @@ def _show_preview(source, result, clip, config, table, token, recommend):
     return frame, anchor, tuple(map(int, chosen))
 
 
-def _prepare_video(source, config, options, analyze):
+def _prepare_video(source, config, options, analyze, password):
     from mtt.rally import scan_video_segments
 
     state = st.session_state
@@ -422,7 +457,7 @@ def _prepare_video(source, config, options, analyze):
     if calibration is None:
         return None
     config, table = calibration
-    frame, anchor, ids = _show_preview(source, result, clip, config, table, token, recommend)
+    frame, anchor, ids = _show_preview(source, result, clip, config, table, token, recommend, password)
     if ids:
         config = replace(config, preview_ids=ids)
         options["target_players"] = "all"
@@ -430,6 +465,30 @@ def _prepare_video(source, config, options, analyze):
                                                     selected_rallies=selected),
                    scan_result=result, preview_anchor=anchor)
     return config
+
+
+def _api_settings(mode):
+    with st.expander("API 智能增强"):
+        presets = {"OpenAI 通用": "openai", "DeepSeek": "deepseek", "自定义": "custom"}
+        name = presets[st.selectbox("API 提供商", list(presets))]
+        preset = ApiProviderConfig(provider=name)
+        url = st.text_input("API Base URL", value=preset.base_url, key=f"api-url-{name}")
+        model = st.text_input("API Model", value=preset.model, key=f"api-model-{name}")
+        env = st.text_input("API Key 环境变量名", value=preset.api_key_env, key=f"api-env-{name}")
+        modes = {"自动判断": None, "仅文本": False, "支持图片": True}
+        vision = modes[st.selectbox("模型图像能力", list(modes), key=f"vision-{name}")]
+        provider = ApiProviderConfig(provider=name, base_url=url, model=model, api_key_env=env,
+                                     vision_capable=vision)
+        password = st.text_input("API Key", type="password", key=f"api-password-{hash((name, provider.base_url))}",
+                                 help="临时密钥仅用于当前网页会话。留空时读取指定的环境变量。")
+        calibrate = st.checkbox("API 关键帧标定球桌与球员")
+        strokes = st.checkbox("API 细粒度技术识别")
+        st.caption("视觉标定发送少量完整画面，视觉精判发送球员裁剪图。仅文本模式只发送结构化特征。")
+        coach_allowed = mode in ("api", "hybrid")
+        coach = st.checkbox("启用云端教练点评", value=True, disabled=not coach_allowed,
+                            help="适用于 API 和混合计算模式。")
+    return password, dict(api_provider=provider, enable_api_calibration=calibrate,
+                          enable_api_stroke_refiner=strokes, enable_api_coach=coach and coach_allowed)
 
 
 def main():
@@ -458,16 +517,14 @@ def main():
             pose_conf = st.slider("姿态置信度", 0., 1., .35, disabled=not gpu)
             ball_size = st.number_input("球推理尺寸", 32, 3072, 1280, 32, disabled=not gpu)
             ball_conf = st.slider("球置信度", 0., 1., .15, disabled=not gpu)
-        cloud = False
-        if mode in ("api", "hybrid"):
-            cloud = st.checkbox("启用云端教练点评", value=True)
-            st.caption("读取 OPENAI_API_KEY，仅发送逐拍指标、误差和球路摘要。")
-        config = ComputeConfig(mode=mode, gpu_weights=weights.strip() or None, enable_api_coach=cloud,
+        password, api_options = _api_settings(mode)
+        config = ComputeConfig(mode=mode, gpu_weights=weights.strip() or None,
                                pose_imgsz=pose_size, pose_conf=pose_conf, ball_imgsz=ball_size,
                                ball_conf=ball_conf, max_players=max_players, smooth_landmarks=smooth,
                                refine_pose=refine, ball_roi_zoom=zoom,
                                batch_size=batch_size, use_fp16=fp16, use_pipeline=pipeline,
-                               ball_backend=ball_backend if gpu else "auto", ball_weights=ball_weights.strip() or None)
+                               ball_backend=ball_backend if gpu else "auto", ball_weights=ball_weights.strip() or None,
+                               **api_options)
         targets = {"全部": "all", "1 号": "1", "2 号": "2"}
         options = dict(target_players=targets[st.selectbox("目标球员", list(targets))],
                        track_ball=st.checkbox("球追踪", value=True),
@@ -487,13 +544,13 @@ def main():
     try:
         if upload and not example:
             source = _save_upload(upload, "training.mp4")
-            config = _prepare_video(source, config, options, analyze)
+            config = _prepare_video(source, config, options, analyze, password)
             st.header("4. 分析与复盘")
             if "result" not in st.session_state and not analyze:
                 st.caption("选择「开始分析」生成标注视频和逐拍报告。")
         if example or (analyze and config is not None):
             ref = _save_upload(reference, "reference.mp4") if reference and not example else None
-            with st.spinner("正在分拍、对比并生成报告…"):
+            with st.spinner("正在分拍、对比并生成报告…"), api_key_scope(password):
                 st.session_state.result = run_analysis(example, source, choice, ref, config, options)
                 st.session_state.result_source = source
     except (OSError, RuntimeError, ValueError, cv2.error) as exc:

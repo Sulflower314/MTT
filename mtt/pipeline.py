@@ -2,15 +2,17 @@
 
 import math
 from bisect import bisect_right
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import fields, replace
 from pathlib import Path
 from statistics import mean
 from time import perf_counter
 
+from . import api_calibration, pose, taxonomy
+from .api_stroke_classifier import refine_strokes
 from .comparison import dtw_compare, generate_suggestions, load_builtin_template
 from .metrics import compute_stroke_metrics
-from . import pose
 from .ball import TableConfig, estimate_spin, track_ball as detect_ball
 from .court import detect_court
 from .coach_api import coach_player
@@ -19,7 +21,8 @@ from .models import (AnalysisReport, BallDiagnostics, BallTrack, ClipConfig, Com
                      RallySegment, SceneSegment, TimelineMap, VideoScanResult, skipped_idle_seconds)
 from .pose import refine_sequences, scheduled_analysis
 from .smoothing import smooth_sequence
-from .tracker import PlayerTracker, TrackingIdentities, parse_players, preview_players, stable_sequences
+from .tracker import (PlayerTracker, TrackingIdentities, _geometry, parse_players, preview_players,
+                      stable_sequences)
 from .reporting import build_analysis_report, export_report
 from .segmentation import SegmentationConfig, refine_impacts, segment_strokes
 from .video import make_synthetic_video, probe_video, read_video, write_annotated_video
@@ -70,12 +73,17 @@ def _pose_scale(sequence):
     return min(1., max(.33, median(sizes) / .24)) if sizes else 1.
 
 
+def _segment(sequence, side="auto"):
+    scale = _pose_scale(sequence)
+    return segment_strokes(sequence, SegmentationConfig(
+        side=side, min_speed=.35*scale, min_displacement=.035*scale))
+
+
 def _measure(sequences, ball):
-    strokes = {}
-    for key, seq in sequences.items():
-        scale = _pose_scale(seq)
-        cfg = SegmentationConfig(min_speed=.35*scale, min_displacement=.035*scale)
-        strokes[key] = segment_strokes(seq, cfg)
+    return _measure_strokes(sequences, ball, {key: _segment(seq) for key, seq in sequences.items()})
+
+
+def _measure_strokes(sequences, ball, strokes):
     if ball:
         swings = refine_impacts(sequences, strokes, ball)
         ball.spin, ball.spin_reason = estimate_spin(ball, next(iter(sequences.values())).fps, swings)
@@ -112,6 +120,11 @@ def _finish(path, out_dir, sequences, info, config, target_players, ball, starte
     first = next(iter(selected.values()))
     info.update(compute_mode=config.mode, target_players=target_players)
     strokes, metrics = measured if measured is not None else _measure(selected, ball)
+    if measured is None:
+        first_impact = min((s.impact_frame for swings in strokes.values() for s in swings), default=None)
+        for key, sequence in selected.items():
+            taxonomy.classify_strokes(sequence, strokes[key], metrics[key], court=court, ball=ball,
+                                      first_impact=first_impact)
     ref_metrics = {}
     if reference:
         _, ref_metrics = _measure(reference, ref_ball)
@@ -327,6 +340,111 @@ def _is_realtime(scene):
     return scene.kind == "playing"
 
 
+def _nearest_span(spans, frame):
+    return min(spans, key=lambda span: max(0, span.start_frame - frame, frame - span.end_frame + 1))
+
+
+def _scene_calibration(path, scene, config, span, frame, prior_anchor, table, roi, scope, warnings):
+    prior_court = prior_anchor.court if prior_anchor is not None else scene.court
+    manual_input = roi is not None or (table is not None and any(v is not None for v in vars(table).values()))
+    manual = manual_input or (prior_court is not None and prior_court.source == "manual")
+    anchor = prior_anchor
+    if prior_anchor is not None and prior_court.source == "api_vision":
+        scene.stats["api_calibration"] = "preview"
+        if not manual:
+            return prior_court, anchor, config
+    elif not manual and config.enable_api_calibration and span is not None and _is_realtime(scene):
+        anchor_frame = min(span.end_frame - 1, max(span.start_frame, frame))
+        result, reason, unsupported = None, "标定接口不可用", not config.api.supports_vision
+        if unsupported:
+            reason = "当前 API 模型不支持图像输入"
+        else:
+            try:
+                result = api_calibration.calibrate_scene(
+                    path, span, config, scene_id=scene.scene_id, anchor_frame=anchor_frame)
+                unsupported = result.vision_unsupported
+                reason = result.reason or reason
+            except api_calibration.VisionUnsupported:
+                unsupported, reason = True, "当前 API 模型不支持图像输入"
+            except api_calibration.ApiError:
+                pass
+        if unsupported and config.api.supports_vision:
+            config = replace(config, api_provider=replace(config.api, vision_capable=False))
+        if result is not None and result.court is not None:
+            anchor = result.anchor or prior_anchor
+            scene.stats["api_calibration"] = "api_vision"
+            if not manual:
+                return result.court, anchor, config
+        else:
+            warnings.append(f"机位 {scene.scene_id} 的 API 标定未完成（{reason}），使用本地标定。")
+            scene.stats["api_calibration"] = "local"
+    if prior_court is not None and prior_court.source == "manual" and not manual_input:
+        return prior_court, anchor, config
+    calibrated = detect_court(path, table=table, court_roi=roi, **scope)
+    if (not manual and prior_court is not None and calibrated.source == "fallback"
+            and prior_court.confidence > calibrated.confidence):
+        return prior_court, anchor, config
+    return calibrated, anchor, config
+
+
+def _scene_hands(anchor, tracking_anchor, indexed_spans, local_results, fps):
+    if anchor is None:
+        return {}
+    hands = {number: side for number, side in anchor.handedness.items() if side in ("left", "right")}
+    if not hands:
+        return {}
+    if anchor is tracking_anchor:
+        return hands
+    if not anchor.centers or not (anchor.court.width and anchor.court.height):
+        return {}
+    centers = {}
+    for index, span in indexed_spans:
+        local = anchor.frame_index - span.start_frame
+        for number, sequence in local_results[index][0].items():
+            if not number:
+                continue
+            start = max(0, local - round(.5 * fps))
+            stop = min(len(sequence.frames), local + round(.5 * fps) + 1)
+            for i in range(start, stop):
+                if (geometry := _geometry(sequence.frames[i], anchor.court)) is not None:
+                    gap = abs(local - i)
+                    if number not in centers or gap < centers[number][0]:
+                        centers[number] = gap, geometry[0]
+    choices = []
+    for number, (_, (x, y)) in centers.items():
+        for candidate, (u, v) in anchor.centers.items():
+            distance = math.hypot(x - u / anchor.court.width, y - v / anchor.court.height)
+            choices.append((distance, number, candidate))
+    matched = {}
+    for distance, number, candidate in choices:
+        if (candidate in hands and distance <= .16
+                and all(other >= distance + .04 for other, player, hint in choices
+                        if (player == number) != (hint == candidate))):
+            matched[number] = hands[candidate]
+    return matched
+
+
+def _classify_segments(segments, results, rallies, first_impacts):
+    starts = [rally.start_frame for rally in rallies]
+    for index, (span, _, scene) in enumerate(segments):
+        players, ball, strokes, metrics = results[index]
+        for number, swings in strokes.items():
+            groups = defaultdict(list)
+            for stroke, metric in zip(swings, metrics[number]):
+                rally = bisect_right(starts, span.start_frame + stroke.impact_frame) - 1
+                groups[rally].append((stroke, metric))
+            for rally, pairs in groups.items():
+                local_strokes, local_metrics = map(list, zip(*pairs))
+                taxonomy.classify_strokes(
+                    players[number], local_strokes, local_metrics, court=scene.court, ball=ball,
+                    first_impact=first_impacts[rally] - span.start_frame)
+                for stroke, metric in pairs:
+                    stroke.technique_features.update(
+                        elbow_angle_start=metric.elbow_angle_start,
+                        elbow_angle_impact=metric.elbow_angle_impact,
+                        elbow_angle_range=metric.elbow_angle_range)
+
+
 def _merge_ball(results):
     if not results:
         return None
@@ -465,46 +583,64 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
         if preview_anchor is not None and preview_anchor.scene_id != anchor_scene.scene_id:
             raise ValueError("预览锚点所在机位已变化，请重新预览")
     calibration_scene = anchor_scene or primary
-    active_scenes = {scene.scene_id for _, _, scene in segments}
+    spans_by_scene = defaultdict(list)
+    for index, (span, _, scene) in enumerate(segments):
+        spans_by_scene[scene.scene_id].append((index, span))
+    scene_anchors = {}
     for scene in scenes:
         scene.stats.update(frame_count=0, players={}, rally_ids=[], realtime_speed=_is_realtime(scene))
-        if scene.scene_id not in active_scenes and scene is not anchor_scene:
+        indexed_spans = spans_by_scene.get(scene.scene_id, ())
+        if not indexed_spans and scene is not anchor_scene:
             continue
         manual_roi = config.court_roi if scene is calibration_scene else None
         scene_table = table if scene is calibration_scene else None
+        frame = (anchor_frame if scene is anchor_scene else
+                 min(scene.end_frame - 1, max(scene.start_frame, scene.representative_frame)))
         scope = {} if legacy_selection and len(scenes) == 1 else dict(
-            frame_span=FrameSpan(scene.start_frame, scene.end_frame),
-            anchor_frame=(anchor_frame if scene is anchor_scene else
-                          min(scene.end_frame - 1, max(scene.start_frame, scene.representative_frame))))
+            frame_span=FrameSpan(scene.start_frame, scene.end_frame), anchor_frame=frame)
+        kept = _nearest_span((span for _, span in indexed_spans), frame) if indexed_spans else None
         with _timed(timings, "court"):
-            calibrated = detect_court(video_path, table=scene_table, court_roi=manual_roi, **scope)
-            prior = preview_anchor.court if scene is anchor_scene and preview_anchor is not None else scene.court
-            scene.court = (prior if prior is not None and calibrated.source == "fallback"
-                           and prior.confidence > calibrated.confidence else calibrated)
+            scene.court, scene_anchors[scene.scene_id], config = _scene_calibration(
+                video_path, scene, config, kept, frame, preview_anchor if scene is anchor_scene else None,
+                scene_table, manual_roi, scope, warnings)
             scene.has_table = scene.court.source != "fallback" and scene.court.table_bbox is not None
             scene.table_confidence = scene.court.confidence
 
-    fallback, results, segment_info = [], {}, {}
+    fallback, local_results, segment_info = [], {}, {}
     reference = ref_ball = None
     with pose.InferenceSession() as session:
+        if anchor_scene is not None and not config.preview_ids:
+            candidate = scene_anchors.get(anchor_scene.scene_id)
+            if candidate is not None and candidate.ids and candidate.court.source == "api_vision":
+                preview_anchor = candidate
         if anchor_scene is not None and preview_anchor is None:
-            preview_options = {k: v for k, v in pose_options.items() if k != "face_hook"}
-            with _timed(timings, "preview"):
-                preview_anchor = preview_players(
-                    video_path, anchor_frame, scene_id=anchor_scene.scene_id,
-                    frame_span=FrameSpan(anchor_scene.start_frame, anchor_scene.end_frame),
-                    config=config, table=table, backend=backend, court=anchor_scene.court,
-                    session=session, **preview_options)
+            api_anchor = scene_anchors.get(anchor_scene.scene_id)
+            if (api_anchor is not None and api_anchor.frame_index == anchor_frame and api_anchor.ids
+                    and set(config.preview_ids) <= set(api_anchor.ids)):
+                preview_anchor = api_anchor
+            else:
+                preview_options = {k: v for k, v in pose_options.items() if k != "face_hook"}
+                with _timed(timings, "preview"):
+                    preview_anchor = preview_players(
+                        video_path, anchor_frame, scene_id=anchor_scene.scene_id,
+                        frame_span=FrameSpan(anchor_scene.start_frame, anchor_scene.end_frame),
+                        config=config, table=table, backend=backend, court=anchor_scene.court,
+                        session=session, **preview_options)
         if preview_anchor is not None and set(config.preview_ids) - set(preview_anchor.ids):
             raise ValueError("锚点没有所选球员编号，请重新预览并选择球员")
         tracking_anchor = preview_anchor if preview_anchor is not None and preview_anchor.ids else None
+        if tracking_anchor is None and preview_anchor is None and not config.preview_ids:
+            tracking_anchor = next((scene_anchors[s.scene_id] for s in scenes
+                                    if scene_anchors.get(s.scene_id) is not None
+                                    and scene_anchors[s.scene_id].ids), None)
         identities = (TrackingIdentities(tracking_anchor, config.preview_ids)
                       if tracking_anchor is not None or len(segments) > 1 else None)
         order = list(range(len(segments)))
         if tracking_anchor is not None:
-            order.sort(key=lambda i: (segments[i][2] is not anchor_scene,
-                                      max(0, segments[i][0].start_frame - anchor_frame,
-                                          anchor_frame - segments[i][0].end_frame + 1)))
+            tracked_frame = tracking_anchor.frame_index
+            order.sort(key=lambda i: (segments[i][2].scene_id != tracking_anchor.scene_id,
+                                      max(0, segments[i][0].start_frame - tracked_frame,
+                                          tracked_frame - segments[i][0].end_frame + 1)))
         elif not config.preview_ids:
             order.sort(key=lambda i: not _is_realtime(segments[i][2]))
         options = dict(enable_reid=enable_reid, track_ball=track_ball, session=session,
@@ -514,6 +650,8 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
             segment_config = config if ordinal == 0 and preview_anchor is None else replace(config, preview_ids=())
             context = (dict(identities=identities, scene_id=scene.scene_id, frame_offset=span.start_frame)
                        if identities is not None else None)
+            if context and scene_anchors.get(scene.scene_id) is not None:
+                context["scene_anchor"] = scene_anchors[scene.scene_id]
             current = segment_info[index] = {}
             decode_span = None if span.start_frame == 0 and span.end_frame == video.frame_count else span
             players, ball = _analyze_clip(video_path, segment_config, backend, current, scene.court,
@@ -521,12 +659,7 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                                           span=decode_span, context=context, **options)
             if current.get("identity_ambiguous"):
                 scene.identity_ambiguous = True
-            measured_players = players
-            if legacy_selection and requested and set(requested) <= players.keys():
-                measured_players = {key: players[key] for key in requested}
-            with _timed(timings, "metrics"):
-                strokes, metrics = _measure(measured_players, ball)
-            results[index] = players, ball, strokes, metrics
+            local_results[index] = players, ball
         if reference_video is not None:
             ref_info = {}
             info.update(reference_video=str(reference_video), reference_compute=ref_info)
@@ -541,7 +674,41 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
         if scene.identity_ambiguous:
             warnings.append(f"机位 {scene.scene_id} 的球员身份存在歧义，请核对编号")
     with _timed(timings, "metrics"):
+        hands_by_scene = {}
+        for scene_id, indexed_spans in spans_by_scene.items():
+            preview_hands = (tracking_anchor.handedness if tracking_anchor is not None
+                             and tracking_anchor.scene_id == scene_id else {})
+            hands_by_scene[scene_id] = {**preview_hands, **_scene_hands(
+                scene_anchors.get(scene_id), tracking_anchor, indexed_spans, local_results, fps)}
+        first_impacts, results = {}, {}
+        rally_starts = [rally.start_frame for rally in rallies]
+        for index, (span, _, scene) in enumerate(segments):
+            players, ball = local_results[index]
+            measured_players = players
+            if legacy_selection and requested and set(requested) <= players.keys():
+                measured_players = {key: players[key] for key in requested}
+            hands = {key: side for key, side in hands_by_scene[scene.scene_id].items()
+                     if side in ("left", "right")}
+            if hands.keys() & measured_players.keys():
+                strokes, metrics = _measure_strokes(
+                    measured_players, ball, {key: _segment(seq, hands.get(key, "auto"))
+                                             for key, seq in measured_players.items()})
+            else:
+                strokes, metrics = _measure(measured_players, ball)
+            for swings in strokes.values():
+                for stroke in swings:
+                    impact = span.start_frame + stroke.impact_frame
+                    rally = bisect_right(rally_starts, impact) - 1
+                    first_impacts[rally] = min(first_impacts.get(rally, impact), impact)
+            results[index] = players, ball, strokes, metrics
+        _classify_segments(segments, results, rallies, first_impacts)
         sequences, ball, measured = _combine_segments(video, segments, results, scenes, rallies)
+    if config.enable_api_stroke_refiner:
+        with _timed(timings, "api_stroke_refiner"):
+            strokes, _ = measured
+            warnings.extend(refine_strokes(video_path, sequences, {
+                key: swings for key, swings in strokes.items() if key and (not requested or key in requested)
+            }, config))
     for current in segment_info.values():
         info.update({key: value for key, value in current.items() if key != "identity_ambiguous"})
     info.update(locked_players=sorted({number for current in segment_info.values()

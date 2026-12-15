@@ -1,7 +1,10 @@
 """MTT 公共数据结构和 MediaPipe 关键点标准。"""
 
 import math
+import os
 from bisect import bisect_right
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Optional
 
@@ -213,6 +216,7 @@ class CourtGeometry:
     player_zones: tuple[Rect, ...] = ()
     ball_envelope: Rect | None = None
     source: str = "fallback"
+    camera_view: str = ""  # 保留视觉模型的斜视判断，orientation 仍为追踪器主轴
 
 
 @dataclass
@@ -236,9 +240,62 @@ class PreviewAnchor:
     centers: dict[int, Point] = field(default_factory=dict)
     clothing: dict[int, PlayerClothingProfile] = field(default_factory=dict)
     positions: dict[int, str] = field(default_factory=dict)
+    handedness: dict[int, str] = field(default_factory=dict)
 
     def __iter__(self):
         return iter((self.image, self.ids, self.court))
+
+
+@dataclass
+class ApiCalibrationResult:
+    court: CourtGeometry | None = None
+    anchor: PreviewAnchor | None = None
+    reason: str = ""
+    frame_indices: tuple[int, ...] = ()
+    vision_unsupported: bool = False
+
+
+_session_key = ContextVar("mtt_session_key", default="")
+
+
+@contextmanager
+def api_key_scope(key: str):
+    """将网页临时密钥限定在本次调用，避免进入配置、缓存和进程环境。"""
+    token = _session_key.set(key.strip())
+    try:
+        yield
+    finally:
+        _session_key.reset(token)
+
+
+@dataclass(frozen=True)
+class ApiProviderConfig:
+    provider: Literal["openai", "deepseek", "custom"] = "openai"
+    base_url: str = ""
+    model: str = ""
+    api_key_env: str = ""
+    vision_capable: bool | None = None
+
+    def __post_init__(self):
+        presets = {
+            "openai": ("https://api.openai.com/v1", "gpt-4o-mini", "OPENAI_API_KEY"),
+            "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat", "DEEPSEEK_API_KEY"),
+            "custom": ("", "", "MTT_API_KEY"),
+        }
+        if self.provider not in presets:
+            raise ValueError("API 提供商须为 openai、deepseek 或 custom")
+        for name, default in zip(("base_url", "model", "api_key_env"), presets[self.provider]):
+            object.__setattr__(self, name, getattr(self, name).strip() or default)
+
+    @property
+    def supports_vision(self) -> bool:
+        if self.vision_capable is not None:
+            return self.vision_capable
+        return self.provider != "deepseek" and not self.model.lower().startswith(
+            ("deepseek-chat", "deepseek-reasoner", "gpt-3.5", "o1-mini"))
+
+    def get_key(self) -> str:
+        return _session_key.get() or os.environ.get(self.api_key_env, "").strip()
 
 
 @dataclass
@@ -283,6 +340,14 @@ class ComputeConfig:
     court_roi: Rect | None = None
     ball_roi_zoom: bool = True
     preview_ids: tuple[int, ...] = ()
+    api_provider: ApiProviderConfig | None = None
+    enable_api_calibration: bool = False
+    enable_api_stroke_refiner: bool = False
+
+    @property
+    def api(self) -> ApiProviderConfig:
+        return self.api_provider or ApiProviderConfig(
+            base_url=self.api_base_url, model=self.api_model, api_key_env=self.api_key_env)
 
     def __post_init__(self):
         for size in (self.pose_imgsz, self.ball_imgsz):
@@ -366,6 +431,18 @@ class PoseSequence:
         return len(self.frames) / self.fps if self.fps > 0 else 0.0
 
 
+TECHNIQUES = {
+    "forehand_drive": "正手攻球", "forehand_loop": "正手拉弧圈",
+    "forehand_flick": "正手挑打", "forehand_smash": "正手扣杀",
+    "forehand_push": "正手搓球", "forehand_serve": "正手发球",
+    "backhand_drive": "反手快拨/快撕", "backhand_flick": "反手拧拉",
+    "backhand_loop": "反手拉弧圈", "backhand_smash": "反手弹击",
+    "backhand_push": "反手搓球", "backhand_serve": "反手发球",
+    "chop": "削球", "block": "防弧圈/挡球", "lob": "放高球",
+    "unknown": "未知", "other": "其他",
+}
+
+
 @dataclass
 class Stroke:
     start_frame: int
@@ -379,6 +456,13 @@ class Stroke:
     impact_source: str = "wrist_peak"
     scene_id: int | None = None
     rally_id: int | None = None
+    technique: str = "unknown"
+    technique_zh: str = "未知"
+    technique_confidence: float = 0.0
+    technique_source: str = "local_rules"
+    technique_evidence: str = ""
+    technique_advice: str = ""
+    technique_features: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.raw_impact_frame is None:

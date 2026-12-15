@@ -15,6 +15,15 @@ from .models import FrameSpan, MEDIAPIPE_LANDMARK_NAMES, PoseSequence, VideoInfo
 BONES = ((11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23),
          (12, 24), (23, 24), (23, 25), (25, 27), (24, 26), (26, 28),
          (27, 31), (28, 32))
+STROKE_OVERLAYS = {
+    "forehand_drive": "FH DRIVE", "forehand_loop": "FH LOOP",
+    "forehand_flick": "FH FLICK", "forehand_smash": "FH SMASH",
+    "forehand_push": "FH PUSH", "forehand_serve": "FH SERVE",
+    "backhand_drive": "BH DRIVE", "backhand_loop": "BH LOOP",
+    "backhand_flick": "BH FLICK", "backhand_smash": "BH SMASH",
+    "backhand_push": "BH PUSH", "backhand_serve": "BH SERVE",
+    "chop": "CHOP", "block": "BLOCK", "lob": "LOB",
+}
 
 
 @contextmanager
@@ -266,6 +275,14 @@ def draw_court(image, court):
                 base = y + round(court.table_y - court.net_top_y)
                 cv2.line(image, (x, y), (x, base), color, unit, cv2.LINE_AA)
             cv2.circle(image, (x, y), 2*unit, color, -1, cv2.LINE_AA)
+    source = "API" if court.source == "api_vision" else "LOCAL"
+    text = f"CAL {source}"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = max(.3, min(image.shape[:2]) / 900)
+    (width, height), _ = cv2.getTextSize(text, font, scale, unit)
+    base = image.shape[0] - 5
+    cv2.rectangle(image, (2, base-height-3), (width+8, base+3), (49, 33, 24), -1)
+    cv2.putText(image, text, (5, base), font, scale, color, unit, cv2.LINE_AA)
 
 
 def _draw_player(image, pose, number, label, scale, locked=False):
@@ -285,7 +302,8 @@ def _draw_player(image, pose, number, label, scale, locked=False):
         n, stroke = label
         phase = next((key for key, (lo, hi) in stroke.phases.items()
                       if lo <= pose.frame_index <= hi), "")
-        text += f" #{n} {stroke.label} {phase}"
+        technique = STROKE_OVERLAYS.get(stroke.technique, stroke.label)
+        text += f" #{n} {technique} {phase}"
         angle = elbow_angle(pose, stroke.active_side or "right")
         if math.isfinite(angle):
             text += f" {angle:.0f}deg"

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import csv
 import json
+from collections import defaultdict
 from dataclasses import fields, is_dataclass
 from html import escape
+from itertools import zip_longest
 from pathlib import Path
+from statistics import mean
 from typing import Any, Iterable
 
-from .models import AnalysisReport, ComparisonResult, PoseSequence, Stroke, StrokeMetrics
+from .models import TECHNIQUES, AnalysisReport, ComparisonResult, PoseSequence, Stroke, StrokeMetrics
 
 
 def build_analysis_report(
@@ -83,6 +86,33 @@ FEATURES.update(COLUMNS)
 FEATURES.update(center_of_mass_x="髋部横移", shoulder_hip_twist="肩髋夹角°")
 
 
+def technique_name(stroke):
+    return TECHNIQUES.get(stroke.technique, stroke.technique_zh or TECHNIQUES["unknown"])
+
+
+def technique_distribution(strokes):
+    return {row["技术细类"]: row["拍数"] for row in technique_distribution_table(strokes)}
+
+
+def technique_distribution_table(strokes):
+    groups = defaultdict(list)
+    for stroke in strokes:
+        groups[technique_name(stroke)].append(stroke.technique_confidence)
+    return [{"技术细类": name, "拍数": len(scores), "平均置信度": f"{mean(scores):.0%}"}
+            for name, scores in sorted(groups.items(), key=lambda item: -len(item[1]))]
+
+
+def technique_source_label(stroke):
+    source = stroke.technique_source
+    return {"api_vision": "API 视觉精判 (api_vision)", "api_text": "API 文本精判 (api_text)",
+            "api": "API 精判", "local_rules": "本地规则", "local": "本地规则"}.get(source, source)
+
+
+def court_source_label(court):
+    return {"manual": "手动校正", "auto": "自动识别", "fallback": "默认布局",
+            "api_vision": "API 视觉标定 (api_vision)"}.get(court.source, court.source)
+
+
 def _seconds(value):
     return "—" if value is None else f"{value:.3f}"
 
@@ -101,6 +131,7 @@ def scene_table(scenes, rallies=()):
              "导出范围 s": _time_range(*ranges.get(s.scene_id, (None, None))),
              "类型": s.kind, "主机位": "是" if s.is_primary else "否",
              "球台": f"{s.table_confidence:.0%}" if s.has_table else "未识别",
+             "标定来源": court_source_label(s.court) if s.court else "—",
              "身份确认": "待确认" if s.identity_ambiguous else "—",
              "统计": json.dumps(_json_value(s.stats), ensure_ascii=False) if s.stats else "—"}
             for s in scenes]
@@ -153,10 +184,15 @@ def export_frame(report, frame, rally=None):
 def metric_table(report, timeline_report=None):
     rallies = {r.rally_id: r for r in timeline_report.rallies} if timeline_report else {}
     rows = []
-    for n, metric in enumerate(report.metrics, 1):
-        row = {"拍次": str(n), "类型": LABELS.get(metric.label, metric.label)}
-        if n <= len(report.strokes):
-            stroke = report.strokes[n-1]
+    for n, (metric, stroke) in enumerate(zip_longest(report.metrics, report.strokes), 1):
+        label = metric.label if metric is not None else stroke.label
+        row = {"拍次": str(n), "类型": LABELS.get(label, label),
+               "技术细类": technique_name(stroke) if stroke else "—",
+               "技术置信度": f"{stroke.technique_confidence:.0%}" if stroke else "—",
+               "判定来源": technique_source_label(stroke) if stroke else "—",
+               "判定依据": (stroke.technique_evidence or "—") if stroke else "—",
+               "技术建议": (stroke.technique_advice or "—") if stroke else "—"}
+        if stroke is not None:
             row["腕峰帧 → 击球帧"] = f"{stroke.raw_impact_frame} → {stroke.impact_frame}"
             row["校核"] = "球路触拍" if stroke.impact_source == "ball_contact" else "腕速峰值"
             row["击球时刻 s"] = f"{stroke.impact_frame/report.fps:.2f}"
@@ -165,7 +201,7 @@ def metric_table(report, timeline_report=None):
                 row.update({"机位": str(stroke.scene_id or "—"), "回合": str(stroke.rally_id or "—"),
                             "导出击球 s": _seconds(None if frame is None else frame / report.fps)})
         for key, label in COLUMNS.items():
-            value = getattr(metric, key)
+            value = getattr(metric, key, None)
             row[label] = "—" if value is None else f"{value:.3f}"
         rows.append(row)
     return rows
@@ -213,8 +249,7 @@ def overview(report):
             lines.append(info[key])
     if report.court:
         court = report.court
-        source = {"manual": "手动校正", "auto": "自动识别", "fallback": "默认布局"}.get(
-            court.source, court.source)
+        source = court_source_label(court)
         view = "左右对打" if court.orientation == "side" else "远近对打"
         lines.append(f"球台与球网 · {source} · {view} · 置信度 {court.confidence:.0%}")
         if court.confidence < .5:
@@ -277,7 +312,7 @@ def _markdown_table(rows):
         return []
 
     def row_line(values):
-        return "| " + " | ".join(escape(v).replace("|", r"\|").replace("\n", " ") for v in values) + " |"
+        return "| " + " | ".join(escape(str(v)).replace("|", r"\|").replace("\n", " ") for v in values) + " |"
 
     names = list(rows[0])
     return [row_line(names), row_line(["---"] * len(names)),
@@ -289,7 +324,7 @@ def _html_table(rows):
         return ""
     names = list(rows[0])
     header = "".join(f"<th>{escape(key)}</th>" for key in names)
-    body = ["<tr>" + "".join(f'<td>{escape(row.get(key, "—"))}</td>' for key in names) + "</tr>"
+    body = ["<tr>" + "".join(f'<td>{escape(str(row.get(key, "—")))}</td>' for key in names) + "</tr>"
             for row in rows]
     return f'<div><table><thead><tr>{header}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
 
@@ -317,7 +352,10 @@ def _markdown(report):
 
 
 def _player_markdown(report, chart, timeline_report):
-    lines = ["", "### 逐拍指标", "", f"![动作指标]({chart})", ""]
+    lines = []
+    if distribution := technique_distribution_table(report.strokes):
+        lines.extend(["", "### 技术细类分布", "", *_markdown_table(distribution)])
+    lines.extend(["", "### 逐拍指标", "", f"![动作指标]({chart})", ""])
     lines.extend(_markdown_table(metric_table(report, timeline_report)))
     lines.extend(["", "### 模板对比与改进建议", ""])
     for i, result in enumerate(report.comparisons or ([report.comparison] if report.comparison else []), 1):
@@ -329,11 +367,14 @@ def _player_markdown(report, chart, timeline_report):
 
 def _player_html(report, chart_name, timeline_report):
     table = _html_table(metric_table(report, timeline_report))
+    distribution = _html_table(technique_distribution_table(report.strokes))
     details = []
     for i, result in enumerate(report.comparisons or ([report.comparison] if report.comparison else []), 1):
         items = "".join(f"<li>{escape(s)}</li>" for s in comparison_details(result))
         details.append(f"<article><h3>第 {i} 拍</h3><ul>{items}</ul></article>")
     summary = "".join(f"<p>{escape(s)}</p>" for s in _summary(report))
+    if distribution:
+        summary += f'<h3>技术细类分布</h3>{distribution}'
     return (summary + f'<h3>逐拍指标</h3><img src="{escape(chart_name)}" alt="动作指标">'
             f'{table}<h3>模板对比与改进建议</h3>{"".join(details)}')
 
@@ -404,24 +445,39 @@ def export_report(report: AnalysisReport, out_dir: str | Path) -> dict[str, Path
     markdown_path = output_dir / "report.md"
     html_path = output_dir / "report.html"
     csv_path = output_dir / "metrics.csv"
+    scenes = {scene.scene_id: scene for scene in report.scenes}
 
     for index, player in enumerate(report.players or [report]):
         stem = f"player_{player.player_id}_metrics" if index else "metrics"
         chart, csv_file = output_dir / (stem+".png"), output_dir / (stem+".csv")
         _write_chart(player, chart)
         headers, rows = _metric_rows(player.metrics)
-        headers += ["player_id", "raw_impact_frame", "impact_frame", "impact_source",
-                    "speed_m_s", "spin"]
-        for row, stroke in zip(rows, player.strokes):
-            row.update(player_id=getattr(player, "player_id", 1),
-                       raw_impact_frame=stroke.raw_impact_frame, impact_frame=stroke.impact_frame,
-                       impact_source=stroke.impact_source)
-            if report.ball:
-                row.update(speed_m_s=report.ball.speed_m_s, spin=report.ball.spin)
+        headers += ["player_id", "raw_impact_frame", "impact_frame", "impact_source", "scene_id", "court_source",
+                    "speed_m_s", "spin", "technique", "technique_zh", "technique_confidence",
+                    "technique_source", "technique_evidence", "technique_advice", "technique_distribution"]
+        distribution = json.dumps(technique_distribution(player.strokes), ensure_ascii=False)
         with csv_file.open("w", encoding="utf-8-sig", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=headers)
             writer.writeheader()
-            writer.writerows(rows)
+            for i, (row, stroke) in enumerate(zip_longest(rows, player.strokes)):
+                if row is None:
+                    row = {"stroke_index": i, "label": stroke.label}
+                row.update(player_id=getattr(player, "player_id", 1), technique_distribution=distribution)
+                if stroke is not None:
+                    scene = scenes.get(stroke.scene_id)
+                    if stroke.scene_id is None:
+                        scene = next((s for s in report.scenes
+                                      if s.start_frame <= stroke.impact_frame < s.end_frame), None)
+                    court = scene.court if scene is not None else (None if scenes else report.court)
+                    row.update(raw_impact_frame=stroke.raw_impact_frame, impact_frame=stroke.impact_frame,
+                               impact_source=stroke.impact_source, scene_id=scene.scene_id if scene else stroke.scene_id,
+                               court_source=court.source if court else "", technique=stroke.technique,
+                               technique_zh=technique_name(stroke), technique_confidence=stroke.technique_confidence,
+                               technique_source=stroke.technique_source, technique_evidence=stroke.technique_evidence,
+                               technique_advice=stroke.technique_advice)
+                    if report.ball:
+                        row.update(speed_m_s=report.ball.speed_m_s, spin=report.ball.spin)
+                writer.writerow(row)
         player.output_files.update(chart=str(chart), csv=str(csv_file))
     markdown_path.write_text(_markdown(report), encoding="utf-8")
     html_path.write_text(_html(report), encoding="utf-8")
@@ -435,6 +491,10 @@ def export_report(report: AnalysisReport, out_dir: str | Path) -> dict[str, Path
     }
     report.output_files.update({key: str(value) for key, value in files.items()})
     data = _json_value(report)
+    for item, player in zip([data, *data["players"]], [report, *report.players]):
+        item["technique_distribution"] = technique_distribution(player.strokes)
+        for entry, stroke in zip(item["strokes"], player.strokes):
+            entry["technique_zh"] = technique_name(stroke)
     if "kept_ratio" in report.clip_summary:
         data["clip_summary"]["skipped_ratio"] = 1 - report.clip_summary["kept_ratio"]
     if report.ball is not None:

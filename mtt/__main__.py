@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 
 from .pipeline import analyze_video, demo
-from .models import ClipConfig, ComputeConfig
+from .models import ApiProviderConfig, ClipConfig, ComputeConfig
 from .ball import TableConfig, ball_backend_names
 from .reporting import clip_overview, overview, rally_table, scene_table
 
@@ -97,9 +97,14 @@ def main(argv=None):
     analyze.add_argument("--ball-weights", help="本地 YOLO 检测或 TrackNet 权重")
     analyze.add_argument("--pose-device", choices=("auto", "cpu", "gpu"), default="auto")
     analyze.add_argument("--api-coach", action=argparse.BooleanOptionalAction, default=True)
-    analyze.add_argument("--api-base-url", default=ComputeConfig.api_base_url)
-    analyze.add_argument("--api-model", default=ComputeConfig.api_model)
-    analyze.add_argument("--api-key-env", default=ComputeConfig.api_key_env, help="密钥所在的环境变量名")
+    analyze.add_argument("--api-provider", choices=("openai", "deepseek", "custom"), default="openai")
+    analyze.add_argument("--api-base-url", default="", help="覆盖提供商预设的 API Base URL")
+    analyze.add_argument("--api-model", default="", help="覆盖提供商预设的模型")
+    analyze.add_argument("--api-key-env", default="", help="密钥所在的环境变量名，默认使用提供商预设")
+    analyze.add_argument("--api-calibrate", action=argparse.BooleanOptionalAction, default=False,
+                         help="启用 API 台桌与球员标定")
+    analyze.add_argument("--api-strokes", action=argparse.BooleanOptionalAction, default=False,
+                         help="启用 API 逐拍技术精判")
     analyze.add_argument("--net-x", type=float, help="球网中心横坐标 px")
     analyze.add_argument("--net-top-y", type=float, help="网顶纵坐标 px")
     analyze.add_argument("--table-y", type=float, help="台面纵坐标 px")
@@ -127,6 +132,8 @@ def main(argv=None):
         if args.command == "demo":
             report = demo(args.out, **options)
         else:
+            provider = ApiProviderConfig(provider=args.api_provider, base_url=args.api_base_url,
+                                         model=args.api_model, api_key_env=args.api_key_env)
             config = ComputeConfig(mode=args.compute_mode, pose_device=args.pose_device,
                                    ball_device=args.ball_device, pose_imgsz=args.pose_imgsz,
                                    pose_conf=args.pose_conf, ball_imgsz=args.ball_imgsz, ball_conf=args.ball_conf,
@@ -137,8 +144,8 @@ def main(argv=None):
                                    batch_size=args.batch_size, use_fp16=args.fp16, use_pipeline=args.pipeline,
                                    ball_backend=args.ball_backend, ball_weights=args.ball_weights,
                                    gpu_weights=args.gpu_weights, enable_api_coach=args.api_coach,
-                                   api_base_url=args.api_base_url, api_model=args.api_model,
-                                   api_key_env=args.api_key_env)
+                                   api_provider=provider, enable_api_calibration=args.api_calibrate,
+                                   enable_api_stroke_refiner=args.api_strokes)
             table = TableConfig(args.net_x, args.net_top_y, args.table_y, args.table_length_px)
             report = analyze_video(args.video, args.out, args.ref, template=args.template,
                                    compute_config=config, table=table, clip_config=_clip_config(args), **options)

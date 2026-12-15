@@ -615,7 +615,8 @@ def _continue_identities(identities, track_profiles, tracks, chosen, scene_id, l
 
 
 def stable_sequences(history, fps, width, height, *, court=None, max_players=None,
-                     preview_ids=(), info=None, identities=None, scene_id=1, frame_offset=0):
+                     preview_ids=(), info=None, identities=None, scene_id=1, frame_offset=0,
+                     scene_anchor=None):
     """选出主对打者，保留选人编号并按帧对齐实测姿态。"""
     tracks, locked, profiles = {}, set(), {}
     for index, frame in enumerate(history):
@@ -678,7 +679,18 @@ def stable_sequences(history, fps, width, height, *, court=None, max_players=Non
                                                     scene_id, limit, numbered)
         elif identities.templates or identities.local_ids:
             chosen = [key for _, key in numbered]
-            numbered, ambiguous = _continue_identities(identities, profiles, tracks, chosen,
+            candidates = profiles
+            if (scene_anchor is not None and scene_anchor is not anchor and scene_anchor.ids
+                    and scene_anchor.scene_id == scene_id
+                    and frame_offset <= scene_anchor.frame_index < frame_offset + len(history)):
+                # 新机位只用当前框筛选对打者，不能将画面左右顺序当成全片身份。
+                local = TrackingIdentities(scene_anchor)
+                matched = _anchor_tracks(tracks, local.templates, profiles, scene_anchor.ids,
+                                         scene_anchor, frame_offset, fps, width, height)
+                if len(matched) == len(scene_anchor.ids):
+                    chosen = [key for _, key, _ in matched]
+                    candidates = {k: profiles[k] for k in chosen if k in profiles}
+            numbered, ambiguous = _continue_identities(identities, candidates, tracks, chosen,
                                                         scene_id, limit, numbered)
         else:
             for number, key in numbered:

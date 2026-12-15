@@ -23,6 +23,31 @@ _TEMPLATE_ALIASES = {
     "反手攻": "backhand.json",
 }
 
+_TECHNIQUE_ADVICE = {
+    "forehand_drive": "引拍时转腰，来球升到合适高度时向前迎击，随挥后及时还原。",
+    "forehand_loop": "降重心引拍，蹬地转髋带动前臂，在触球瞬间向前上方加速摩擦。",
+    "forehand_flick": "上步靠近短球，肘部留出空间，借前臂和手腕向前上方挑起，击后退回。",
+    "forehand_smash": "先用步法找准高球落点，抬拍准备，在高点击球并向前下方压住弧线。",
+    "forehand_push": "上步迎短球，适度打开拍面，轻擦球的中下部，控制过网高度和落点。",
+    "forehand_serve": "稳定抛球节奏，用转腰带动前臂，在相近的触球点练习不同的摩擦方向。",
+    "backhand_drive": "拍放身前，以肘部为支点向前拨出，连续击球时缩短还原路线。",
+    "backhand_flick": "上步将肘带到台内，引拍时适度屈腕，触球时用前臂带动手腕向前上方展开。",
+    "backhand_loop": "屈膝放低拍头，腹前引拍，由腿和躯干带动前臂向前上方拉起。",
+    "backhand_smash": "提前把拍放在身前，缩短引拍，在合适高度用前臂与手腕快速弹击。",
+    "backhand_push": "肘放身前，微开拍面迎球，轻擦中下部并收住动作，练习搓短和搓长的力度。",
+    "backhand_serve": "抛球后保持肘部位置稳定，触球时用前臂带动手腕，控制第一落点。",
+    "chop": "退到来球下落轨迹旁，抬拍引拍，向前下方摩擦，按来球旋转调整拍面。",
+    "block": "在身前尽早触球，缩短引拍和随挥，按来球速度与旋转微调拍面。",
+    "lob": "退台移动到球后，借腿部伸展向上托送，把弧线和落点送深后迅速还原。",
+    "other": "逐帧复看引拍、触球和随挥，确认击球动作后再做针对性练习。",
+    "unknown": "复看触球附近的球与手腕位置，优先选择两者清晰可见的片段。",
+}
+
+
+def technique_advice(code: str) -> str:
+    """返回本地分类与 API 精判共用的中文训练建议。"""
+    return _TECHNIQUE_ADVICE.get(code, _TECHNIQUE_ADVICE["unknown"])
+
 
 def _feature_mapping(value: Any) -> dict[str, Any]:
     if isinstance(value, StrokeMetrics):
@@ -194,4 +219,4 @@ def generate_suggestions(
     return suggestions
 
 
-__all__ = ["dtw_compare", "load_builtin_template", "generate_suggestions"]
+__all__ = ["dtw_compare", "load_builtin_template", "generate_suggestions", "technique_advice"]
