@@ -2,7 +2,29 @@
 
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+
+
+@dataclass(frozen=True)
+class ComputeConfig:
+    mode: Literal["cpu", "gpu", "api", "hybrid"] = "cpu"
+    pose_device: Literal["auto", "cpu", "gpu"] = "auto"
+    ball_device: Literal["auto", "cpu", "gpu"] = "auto"
+    gpu_backend: str = "yolo_pose_gpu"
+    gpu_weights: str | None = None
+    enable_api_coach: bool = True
+    api_base_url: str = "https://api.openai.com/v1"
+    api_model: str = "gpt-4o-mini"
+    api_key_env: str = "OPENAI_API_KEY"
+
+    def __post_init__(self):
+        if self.mode not in ("cpu", "gpu", "api", "hybrid"):
+            raise ValueError("计算模式无效")
+        for device in (self.pose_device, self.ball_device):
+            if device not in ("auto", "cpu", "gpu"):
+                raise ValueError("设备仅支持 auto、cpu、gpu")
+            if device == "gpu" and self.mode in ("cpu", "api"):
+                raise ValueError("指定 GPU 设备请使用 gpu 或 hybrid 模式")
 
 
 MEDIAPIPE_LANDMARK_NAMES = [
@@ -64,6 +86,12 @@ class Stroke:
     label: str = "other"
     confidence: float | None = None
     active_side: str = ""
+    raw_impact_frame: int | None = None
+    impact_source: str = "wrist_peak"
+
+    def __post_init__(self):
+        if self.raw_impact_frame is None:
+            self.raw_impact_frame = self.impact_frame
 
 
 @dataclass
@@ -81,6 +109,14 @@ class StrokeMetrics:
     knee_angle_impact: float | None = None
     knee_angle_range: float | None = None
     feature_series: dict[str, list[float]] = field(default_factory=dict)
+    trunk_lean: float | None = None
+    shoulder_tilt: float | None = None
+    stance_width: float | None = None
+    lateral_excursion: float | None = None
+    ankle_angle: float | None = None
+    impact_offset_x: float | None = None
+    impact_offset_y: float | None = None
+    wrist_angle: float | None = None
 
 
 @dataclass
@@ -95,6 +131,43 @@ class ComparisonResult:
 
 
 @dataclass
+class BallPoint:
+    frame_index: int
+    x: float
+    y: float
+    predicted: bool = False
+    speed_px_s: float | None = None
+
+
+@dataclass
+class BallTrack:
+    points: list[BallPoint] = field(default_factory=list)
+    crossings: list[dict] = field(default_factory=list)
+    bounces: list[int] = field(default_factory=list)
+    turns: list[int] = field(default_factory=list)
+    contacts: dict[int, int] = field(default_factory=dict)
+    speed_px_s: float | None = None
+    speed_m_s: float | None = None
+    spin: str = "unknown"
+    spin_reason: str = "连续观测不足"
+    calibration: dict = field(default_factory=dict)
+
+
+@dataclass
+class PlayerReport:
+    player_id: int
+    fps: float
+    frame_count: int
+    strokes: list[Stroke]
+    metrics: list[StrokeMetrics]
+    comparison: ComparisonResult | None
+    comparisons: list[ComparisonResult | None]
+    metadata: dict = field(default_factory=dict)
+    output_files: dict[str, str] = field(default_factory=dict)
+    coach: str = ""
+
+
+@dataclass
 class AnalysisReport:
     input_video: str
     fps: float
@@ -105,6 +178,8 @@ class AnalysisReport:
     output_files: dict[str, str] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     comparisons: list[Optional[ComparisonResult]] = field(default_factory=list)
+    players: list[PlayerReport] = field(default_factory=list)
+    ball: BallTrack | None = None
 
 
 def dataclass_to_dict(value: Any) -> Any:

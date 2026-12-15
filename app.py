@@ -7,18 +7,19 @@ import cv2
 import streamlit as st
 
 from mtt.pipeline import analyze_video, demo
-from mtt.reporting import LABELS, comparison_details, metric_table
+from mtt.models import ComputeConfig
+from mtt.reporting import LABELS, comparison_details, metric_table, overview
 from mtt.video import make_web_preview
 
 CHOICES = {"自动匹配正反手": "auto", "内置正手攻": "forehand",
            "内置反手攻": "backhand", "上传参考视频": "video"}
 
 
-def run_analysis(example, upload, choice, reference):
+def run_analysis(example, upload, choice, reference, config, options):
     folder = Path("out") / "streamlit" / uuid4().hex
     folder.mkdir(parents=True)
     if example:
-        report = demo(folder)
+        report = demo(folder, **options)
     else:
         source = folder / "training.mp4"
         source.write_bytes(upload.getbuffer())
@@ -27,7 +28,7 @@ def run_analysis(example, upload, choice, reference):
             ref = folder / "reference.mp4"
             ref.write_bytes(reference.getbuffer())
             choice = "auto"
-        report = analyze_video(source, folder, ref, template=choice)
+        report = analyze_video(source, folder, ref, template=choice, compute_config=config, **options)
     try:
         preview = make_web_preview(report.output_files["annotated_video"], folder / "preview.webm")
     except (OSError, RuntimeError, cv2.error):
@@ -36,9 +37,24 @@ def run_analysis(example, upload, choice, reference):
 
 
 def show_result(report, preview):
-    files = report.output_files
+    files = report.output_files.copy()
     st.subheader("合成演示结果" if report.metadata.get("mode") else "训练分析结果")
-    for key in ("notice", "reference_notice"):
+    for line in overview(report):
+        st.caption(line)
+    if report.ball and report.ball.points:
+        with st.expander("球轨迹与过网高度"):
+            st.scatter_chart([{"横坐标 px": p.x, "高度 px（相对台面）": report.ball.calibration["table_y"]-p.y,
+                               "帧号": p.frame_index} for p in report.ball.points if not p.predicted],
+                             x="横坐标 px", y="高度 px（相对台面）", color="帧号")
+            if report.ball.crossings:
+                st.dataframe(report.ball.crossings, hide_index=True)
+    if report.players:
+        choices = {f"{p.player_id} 号球员": p for p in report.players}
+        report = choices[st.selectbox("查看球员", list(choices))]
+        files.update(report.output_files)
+        st.markdown("**AI 教练深度点评**" if report.metadata["coach_source"] == "api" else "**本地规则建议**")
+        st.text(report.coach)
+    for key in ("notice", "reference_notice", "coach_notice"):
         if key in report.metadata:
             st.warning(report.metadata[key])
     counts = st.columns(4)
@@ -59,7 +75,9 @@ def show_result(report, preview):
             i = st.selectbox("逐拍复盘", range(len(report.strokes)),
                              format_func=lambda n: f"第 {n+1} 拍 · {LABELS[report.strokes[n].label]}")
             stroke = report.strokes[i]
-            st.caption(f"击球时刻约 {stroke.impact_frame/report.fps:.2f} 秒")
+            method = "球路触拍校核" if stroke.impact_source == "ball_contact" else "采用腕速峰值"
+            st.caption(f"{method} · 腕峰帧 {stroke.raw_impact_frame} → 击球帧 {stroke.impact_frame}"
+                       f" · {stroke.impact_frame/report.fps:.2f} 秒")
             result = report.comparisons[i]
             details = comparison_details(result)
             st.write(details[0])
@@ -83,8 +101,20 @@ def show_result(report, preview):
 def main():
     st.set_page_config(page_title="MTT · 乒乓球动作分析", layout="wide")
     st.title("MTT · 乒乓球动作分析")
-    st.caption("选择单人、全身入镜的训练片段。击球时刻由手腕速度估计，建议结合视频复看。")
+    st.caption("建议固定侧面机位，让全身、持拍手和球台清晰入镜。球员按初始位置从左到右编号。")
     with st.sidebar:
+        modes = {"CPU": "cpu", "GPU": "gpu", "API": "api", "混合": "hybrid"}
+        mode = modes[st.selectbox("计算模式", list(modes))]
+        weights = st.text_input("本地 YOLO Pose 权重路径") if mode in ("gpu", "hybrid") else None
+        cloud = False
+        if mode in ("api", "hybrid"):
+            cloud = st.checkbox("启用云端教练点评", value=True)
+            st.caption("读取 OPENAI_API_KEY，仅发送逐拍指标、误差和球路摘要。")
+        config = ComputeConfig(mode=mode, gpu_weights=weights, enable_api_coach=cloud)
+        targets = {"全部": "all", "1 号": "1", "2 号": "2"}
+        options = dict(target_players=targets[st.selectbox("目标球员", list(targets))],
+                       track_ball=st.checkbox("球追踪", value=True),
+                       enable_reid=st.checkbox("外观防串号"))
         st.header("训练素材")
         upload = st.file_uploader("训练视频", type=["mp4"])
         choice = CHOICES[st.selectbox("对比方式", list(CHOICES))]
@@ -93,18 +123,18 @@ def main():
                             disabled=not upload or (choice == "video" and not reference))
         st.divider()
         example = st.button("运行合成演示")
-        st.caption("演示使用内置合成数据，无需上传视频。")
+        st.caption("演示使用离线双人合成姿态，沿用选人和追踪开关。")
     if analyze or example:
         st.session_state.pop("result", None)
         try:
             with st.spinner("正在分拍、对比并生成报告…"):
-                st.session_state.result = run_analysis(example, upload, choice, reference)
+                st.session_state.result = run_analysis(example, upload, choice, reference, config, options)
         except (OSError, RuntimeError, ValueError, cv2.error) as exc:
             st.error(f"分析失败，请检查输入视频与本地模型。{exc}")
     if "result" in st.session_state:
         show_result(*st.session_state.result)
     elif not (analyze or example):
-        st.info("从侧栏上传 MP4，或运行合成演示查看三拍正反手对比。")
+        st.info("从侧栏上传 MP4，或运行合成演示查看双人对练。")
 
 
 if __name__ == "__main__":

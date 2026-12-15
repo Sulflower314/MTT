@@ -2,6 +2,7 @@
 
 from .models import (
     AnalysisReport,
+    BallPoint, BallTrack, ComputeConfig, PlayerReport,
     ComparisonResult,
     Landmark,
     PoseFrame,
@@ -16,6 +17,7 @@ from .pose import PoseBackend, register_pose_backend
 __all__ = [
     "analyze_video", "demo", "run_demo", "PoseBackend", "register_pose_backend",
     "AnalysisReport",
+    "BallPoint", "BallTrack", "ComputeConfig", "PlayerReport",
     "ComparisonResult",
     "Landmark",
     "PoseFrame",
@@ -24,4 +26,4 @@ __all__ = [
     "StrokeMetrics",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

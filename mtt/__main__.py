@@ -6,6 +6,9 @@ from pathlib import Path
 import cv2
 
 from .pipeline import analyze_video, demo
+from .models import ComputeConfig
+from .ball import TableConfig
+from .reporting import overview
 
 
 def main(argv=None):
@@ -16,21 +19,48 @@ def main(argv=None):
     analyze = commands.add_parser("analyze", help="分析本地视频")
     analyze.add_argument("video", type=Path)
     analyze.add_argument("--out", type=Path, default=Path("out"))
+    analyze.add_argument("--compute-mode", choices=("cpu", "gpu", "api", "hybrid"), default="cpu")
+    analyze.add_argument("--gpu-weights", help="本地 YOLO Pose 权重路径")
+    analyze.add_argument("--pose-device", choices=("auto", "cpu", "gpu"), default="auto")
+    analyze.add_argument("--api-coach", action=argparse.BooleanOptionalAction, default=True)
+    analyze.add_argument("--api-base-url", default=ComputeConfig.api_base_url)
+    analyze.add_argument("--api-model", default=ComputeConfig.api_model)
+    analyze.add_argument("--api-key-env", default=ComputeConfig.api_key_env, help="密钥所在的环境变量名")
+    analyze.add_argument("--net-x", type=float, help="球网中心横坐标 px")
+    analyze.add_argument("--net-top-y", type=float, help="网顶纵坐标 px")
+    analyze.add_argument("--table-y", type=float, help="台面纵坐标 px")
+    analyze.add_argument("--table-length-px", type=float, help="球台在画面中的长度 px")
+    for command in (example, analyze):
+        command.add_argument("--players", default="all", help="all 或以逗号分隔的球员编号")
+        command.add_argument("--track-ball", action=argparse.BooleanOptionalAction, default=True)
+        command.add_argument("--reid", action=argparse.BooleanOptionalAction, default=False)
     refs = analyze.add_mutually_exclusive_group()
     refs.add_argument("--ref", type=Path, help="参考视频")
     refs.add_argument("--template", choices=("auto", "forehand", "backhand"), default="auto")
     args = parser.parse_args(argv)
+    options = dict(target_players=args.players, enable_reid=args.reid, track_ball=args.track_ball)
     try:
         if args.command == "demo":
-            report = demo(args.out)
+            report = demo(args.out, **options)
         else:
-            report = analyze_video(args.video, args.out, args.ref, template=args.template)
+            config = ComputeConfig(mode=args.compute_mode, pose_device=args.pose_device,
+                                   gpu_weights=args.gpu_weights, enable_api_coach=args.api_coach,
+                                   api_base_url=args.api_base_url, api_model=args.api_model,
+                                   api_key_env=args.api_key_env)
+            table = TableConfig(args.net_x, args.net_top_y, args.table_y, args.table_length_px)
+            report = analyze_video(args.video, args.out, args.ref, template=args.template,
+                                   compute_config=config, table=table, **options)
     except (OSError, ValueError, RuntimeError, cv2.error) as exc:
         parser.exit(1, f"分析失败：{exc}\n")
-    print(f"共 {report.frame_count} 帧，检测到 {len(report.strokes)} 拍。")
-    for key in ("notice", "reference_notice"):
-        if key in report.metadata:
-            print(report.metadata[key])
+    print(f"共 {report.frame_count} 帧，检测到 {sum(len(p.strokes) for p in report.players)} 拍。")
+    for line in overview(report):
+        print(line)
+    for player in report.players or [report]:
+        if report.players:
+            print(f"{player.player_id} 号球员 · {len(player.strokes)} 拍 · {player.output_files['csv']}")
+        for key in ("notice", "reference_notice", "coach_notice"):
+            if key in player.metadata:
+                print(player.metadata[key])
     for path in report.output_files.values():
         print(path)
     return 0

@@ -1,88 +1,61 @@
-# MTT 架构设计
+# MTT V2 架构与接口
 
-## 1. 目录与边界
+## 数据流
 
 ```text
-mtt/
-  __init__.py          公共导出与版本
-  models.py            公共数据结构、MediaPipe 关键点常量
-  pose.py              姿态后端与姿态序列提取
-  video.py             视频读写、合成视频、骨架叠加
-  segmentation.py      手腕速度分拍与动作分类
-  metrics.py            生物力学指标
-  comparison.py         DTW、模板与中文建议
-  reporting.py           图表、HTML、Markdown、JSON、CSV
-  pipeline.py            端到端分析编排
-  __main__.py            CLI
-app.py                  Streamlit 界面
-tests/                   合成数据单元测试与端到端测试
-models/pose_landmarker_full.task
+CLI / Streamlit → pipeline.analyze_video
+  ├─ pose.scheduled_poses → tracker.PlayerTracker → 每人一个 PoseSequence
+  ├─ ball.track_ball → BallTrack
+  ├─ 选中球员 → segment_strokes → refine_impacts → compute_stroke_metrics
+  ├─ 同类参考拍或模板 → DTW → 规则建议 → 可选 coach_api
+  └─ AnalysisReport → 标注 MP4、HTML、Markdown、JSON、分人 CSV 与 PNG
 ```
 
-各模块通过 `models.py` 的数据结构交互。视频和姿态后端由 `pose.py`、`video.py` 负责，分拍和分类由 `segmentation.py` 负责，指标及模板比较由 `metrics.py`、`comparison.py` 负责，输出由 `reporting.py` 负责。`pipeline.py` 只做编排，避免业务逻辑散落在 CLI 或 UI 中。
+视频按帧读取。姿态提取、可选球检测、最终标注分别顺序解码，内存中保留姿态、球心和特征。演示复用相同的关联、球检测、校核、比较和导出路径，姿态输入由合成器提供。训练与参考视频各自创建后端实例。
 
-## 2. 统一关键点标准
+```python
+from mtt import ComputeConfig, analyze_video
+from mtt.ball import TableConfig
 
-内部统一采用 MediaPipe Pose Landmarker 的 33 点顺序，坐标使用归一化 `x/y/z`，可选 `visibility`。核心点如下，索引与 MediaPipe 官方顺序保持一致。
+config = ComputeConfig(mode="hybrid", pose_device="auto", ball_device="cpu",
+                       enable_api_coach=False, gpu_weights="models/pose.pt")
+report = analyze_video("train.mp4", "out/session", compute_config=config,
+                       target_players="1,2", enable_reid=True, track_ball=True,
+                       table=TableConfig(net_x=640, net_top_y=390, table_y=440, length_px=900))
+for player in report.players:
+    print(player.player_id, len(player.strokes), player.coach)
+```
 
-| 索引 | 名称 | 用途 |
-|---:|---|---|
-| 0 | nose | 头部参考 |
-| 11/12 | left_shoulder / right_shoulder | 肩线、肩髋扭转 |
-| 13/14 | left_elbow / right_elbow | 肘角 |
-| 15/16 | left_wrist / right_wrist | 分拍、手腕速度 |
-| 23/24 | left_hip / right_hip | 髋线、重心 |
-| 25/26 | left_knee / right_knee | 膝角 |
-| 27/28 | left_ankle / right_ankle | 下肢辅助 |
-| 29/30 | left_heel / right_heel | 足部辅助 |
-| 31/32 | left_foot_index / right_foot_index | 足部辅助 |
+## 调度与后端
 
-完整映射由 `MEDIAPIPE_LANDMARK_NAMES` 提供。YOLO-pose 等后端必须在适配器内映射到这 33 个位置，并返回相同的数据结构。后端注册接口为 `register_pose_backend(name, factory)`，默认名为 `mediapipe`。
+- `models.ComputeConfig` 是不可变配置。CPU 和 API 默认使用本地 MediaPipe。GPU 和混合模式探测 torch、ultralytics、CUDA、onnxruntime 及其 CUDA provider。默认 GPU 适配器 `yolo_pose_gpu` 读取本地 COCO 17 点姿态权重。ONNX 探测供自定义后端使用。GPU 模式显式报错，混合模式失败后从头用 CPU 解码。报告 `metadata` 记录实际 `backend`、`pose_device`、`ball_device`、可选探测结果和回退说明。参考视频设备单列在 `reference_compute`。
+- 用 `register_pose_backend(name, factory)` 注册。CPU 自定义后端通过 `backend=name` 指定，GPU 自定义后端通过 `ComputeConfig(gpu_backend=name, mode="gpu")` 指定。实例实现 `estimate(frame_bgr, timestamp_ms)`，接受 BGR 图和严格递增的整数毫秒，返回一个 `PoseFrame`、多人列表或 `None`。每个视频结束或异常退出时执行 `close()`。GPU 工厂在配置了权重时收到 `weights`。
+- `extract_players` 默认向 MediaPipe 传入 `num_poses=4`，返回编号到序列的映射。旧接口 `extract_pose_sequence` 返回首个序列。帧号从 0 开始，内部时间单位为秒。缺测帧用空关键点列表保持时间轴。无人时用内部编号 0 保存时间轴，报告的 `players` 为空。
+- `mtt.ball.BallDetector` 是结构化协议。检测器实现 `detect(image)`，按优先级返回像素球心 `[(x, y), ...]`。接入 TrackNet 或 YOLO 时向分析函数传入无参 `ball_detector_factory`，由适配器维护帧窗口。GPU 检测器声明 `device = "gpu"`。内置 `MotionDetector` 使用 CPU，显式指定 GPU 球检测但缺少插件时按模式报错或降级。
 
-## 3. 核心数据结构
+## 关联与缺测
 
-- `Landmark`: 单个关键点的 `x/y/z/visibility`。
-- `PoseFrame`: 一帧关键点、帧号、时间戳、图像尺寸。
-- `PoseSequence`: 帧率、图像尺寸与 `PoseFrame` 列表。
-- `Stroke`: 一拍的起止帧、击球帧、引拍/击球/随挥阶段和分类标签。
-- `StrokeMetrics`: 一拍的肘角、肩髋扭转角、手腕峰值速度、引拍到击球时长、重心起伏、膝角等指标。
-- `ComparisonResult`: 总 DTW 距离、每个关节或特征的距离、对齐路径和建议。
-- `AnalysisReport`: 输入信息、`PoseSequence` 摘要、`Stroke` 列表、指标列表、比较结果和输出文件。
+`PoseFrame` 沿用 MediaPipe 的 33 点顺序。肩 11/12、肘 13/14、腕 15/16、小指 17/18、食指 19/20、髋 23/24、膝 25/26、踝 27/28、脚尖 31/32。缺少的点必须将可见度设为 0。坐标非有限或可见度低于 0.5 时视为缺测。YOLO 适配器只填充有对应关系的点。
 
-数据结构使用 dataclass，支持 JSON 序列化辅助函数，角度单位为度，速度单位为归一化坐标/秒，时长单位为秒。
+`tracker.PlayerTracker` 根据肩髋中心和人体框过滤边缘与过小目标。用平滑速度预测中心和框，距离、尺度门限排除不合理跳变，按距离和 IoU 建立代价矩阵，使用线性分配求一对一匹配。开启 `enable_reid` 时提取躯干中心区域的 HSV 直方图，歧义和重入才计入外观差异。可选 `face_hook(image, pose)` 返回同维归一化向量或 None，默认无模型，特征不落盘。两人重叠且唯一候选代价相近时留空。约半秒后过期。按轨迹最初约 0.3 秒的横坐标中位数排序，短暂出现的目标不编号。
 
-帧号从 0 开始，与列表下标相同。时间戳采用秒，只有传入姿态后端时换算为严格递增的整数毫秒。未检测到人体时保留空关键点列表。可见度低于 0.5 或坐标非有限的点按缺失处理。某特征有效样本不足 70% 时，指标记为 `null` 并从 DTW 中排除，其他短缺口用线性插值补齐。
+## 球路与触拍
 
-`Stroke.active_side` 记录持拍侧，独立于正反手标签。阶段 `backswing`、`impact`、`follow_through` 是互不重叠的闭区间，击球阶段只占峰值帧。规则分类没有校准过概率，`confidence` 留空。
+1. `MotionDetector` 用相邻帧灰度差检查运动，分别筛选白色和橙色小圆斑。首帧缺少前帧。四维卡尔曼状态为像素位置与每帧速度，在预测中加入竖直重力项。折返时重置速度，短缺口最多外推 3 帧。孤立观测过滤，预测帧标记 `predicted`。
+2. `TableConfig` 的坐标单位是原图像素。未指定时，先在首帧用 Canny 和概率霍夫变换查找横跨中心的台边，再以画面比例兜底。假设侧视、方形像素、标准台长 2.74 m 和网高 0.1525 m。相邻实测球心距离乘 FPS 得到 px/s，乘 `2.74 / length_px` 得近似 m/s。球心跨越网柱时线性插值，网顶 y 减球心 y 后按画面高度归一化，并按同一比例换算厘米。
+3. 台面附近速度由下变上且水平方向未反转时记弹台。横向反转且相邻速度点积为负时记折返。事件以帧号关联 `BallTrack.points`。轨迹中断、预测帧和事件分割飞行段。每段至少 6 帧，剔除高残差拟合，取二次项加速度中位数。竖直加速度相对 9.81 m/s² 的偏差结合弹台速度比、反射角差和触拍腕部方向估计 `topspin`、`backspin` 或 `no_spin`。显著横向加速度给出 `sidespin` 提示，证据不足返回 `unknown`。这是一组未标定的二维启发式规则。
+4. `segment_strokes` 根据主手腕速度峰分拍，`Stroke.active_side` 独立于正反手分类。可用 `SegmentationConfig(classifier=...)` 注入 `StrokeClassifier`。`refine_impacts` 在拍内腕峰附近检查折返点，按球与持拍腕的像素距离一对一分配。保留 `raw_impact_frame`，校正 `impact_frame`、`impact_source` 和三个闭区间阶段。无球、远离手腕或仅有预测时继续用腕峰。
 
-`AnalysisReport.comparisons` 与逐拍指标一一对应，无匹配时该项为 `null`。`comparison` 汇总可比拍的平均距离和去重建议。逐拍 `alignment_path` 使用片段内从 0 开始的相对下标，`phase_distances` 以学员阶段归组，保留各特征原始单位。参考视频取首个同类动作，自动模板仅匹配正手攻与反手攻。
+## 指标、对比与输出
 
-## 4. 接口契约
+`StrokeMetrics.feature_series` 是逐帧序列。像素坐标用于角度，归一化画面坐标用于平移与速度。有效样本少于 70% 时排除该序列，其他缺口线性插值。新增击球帧指标要求该帧有有效观测。手部优先食指，缺失时使用小指。侧视、斜视会改变投影角度。
 
-### `pose.py`
+`comparison.dtw_compare` 使用共有特征，双髋横纵坐标先减去起始值。按提示阈值缩放后共用一条对齐路径，以原单位汇总平均绝对差。引拍时长另算。按学员侧引拍、击球和随挥分组，逐拍生成规则建议。内置模板为示例，旧模板仅匹配已有字段。
 
-`PoseBackend` 提供 `estimate(frame_bgr, timestamp_ms) -> Optional[PoseFrame]` 与 `close() -> None`。`MediaPipePoseBackend(model_path, min_pose_detection_confidence=0.5, ...)` 使用 `mediapipe.tasks.python.vision.PoseLandmarker` 和 `models/pose_landmarker_full.task`，不得调用已移除的 `mp.solutions`。`extract_pose_sequence(video_path, backend="mediapipe", ...) -> PoseSequence`。
+`coach_api.coach_player` 仅对启用云端的 API 或混合模式发起请求，每位有有效挥拍的球员一次。向 `api_base_url/chat/completions` 发送结构化 JSON 摘要，凭据从 `api_key_env` 读取，禁用重定向，远程要求 HTTPS。缺少配置、超时、HTTP 错误或响应结构无效时保留本地建议。原始响应、请求头和环境变量值不写入报告。
 
-### `video.py`
+`AnalysisReport.players` 的每个 `PlayerReport` 持有独立的 `strokes`、`metrics`、`comparisons`、汇总 `comparison`、`coach`、元数据和图表及 CSV 路径。无匹配的逐拍对比为 null。顶层旧字段兼容首位选中球员，`ball` 全片共享，禁用时为 null。JSON 不允许非有限值。CLI、HTML、Markdown 与 Streamlit 复用 `reporting.py` 的摘要与表格格式。
 
-`read_video(path) -> iterator[(frame_index, timestamp, frame)]`，`write_annotated_video(input_path, output_path, sequence, strokes) -> Path`，`make_synthetic_video(path, sequence, ...) -> Path`。输入输出失败时抛出清晰的 `RuntimeError`。
+## 回归测试
 
-### `segmentation.py`
-
-`segment_strokes(sequence, config=None) -> list[Stroke]`，按主手腕速度峰值检测候选击球点，并用局部窗口标出引拍、击球、随挥。`classify_stroke(sequence, stroke) -> str` 返回 `forehand`、`backhand` 或 `other`。`StrokeClassifier` 预留轻量模型替换接口。
-
-### `metrics.py` 与 `comparison.py`
-
-`compute_stroke_metrics(sequence, stroke) -> StrokeMetrics`。`dtw_compare(stroke_features, reference_features) -> ComparisonResult`。`load_builtin_template(label) -> dict`，`generate_suggestions(metrics, comparison) -> list[str]`。
-
-### `reporting.py`、`pipeline.py`
-
-`build_analysis_report(...) -> AnalysisReport`，`export_report(report, out_dir) -> dict[str, Path]`。`analyze_video(video_path, out_dir, reference_video=None, ...) -> AnalysisReport` 负责调用完整流程。报告至少输出 HTML、Markdown、JSON、CSV 和 PNG 图表。
-
-## 5. CLI 与 UI
-
-`python -m mtt demo --out out_demo` 使用已知合成关键点和视频执行下游分析。`python -m mtt analyze <video> [--ref <ref_video> | --template auto|forehand|backhand] --out <dir>` 使用姿态后端进行推理。`app.py` 通过 `pipeline.py` 运行分析，复用报告中的指标和建议格式，通过 `video.py` 转码 WebM 预览。
-
-## 6. 测试策略
-
-测试不得依赖网络或真实视频。使用确定性合成关键点序列验证分拍、分类、指标和 DTW，使用 OpenCV 生成短视频验证读写和端到端 CLI。MediaPipe 后端单独在模型存在时测试，环境缺少可用模型时应清晰跳过或返回可诊断错误。
+`.venv\Scripts\python -m pytest -q` 使用项目内临时目录。原测试覆盖单人兼容、视频读写、模型空帧和 UI 上传。V2 测试覆盖交叉遮挡、外观、重入、选人、关节缺测、标定、球路、旋转、触拍、设备降级、模拟 API、双人报告与 Streamlit 切换。GPU 模拟和合成轨迹不提供真实硬件性能或实拍精度结论。

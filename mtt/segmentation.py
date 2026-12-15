@@ -113,3 +113,37 @@ def segment_strokes(sequence: PoseSequence, config: SegmentationConfig | None = 
         stroke.label = classify(sequence, stroke)
         strokes.append(stroke)
     return strokes
+
+
+def refine_impacts(sequences, strokes_by_player, track):
+    """按球腕距离分配折点，每个折点和每一拍最多匹配一次。"""
+    points = {p.frame_index: p for p in track.points if not p.predicted}
+    candidates = []
+    for number, strokes in strokes_by_player.items():
+        seq = sequences[number]
+        for n, stroke in enumerate(strokes):
+            for i in track.turns:
+                if not stroke.start_frame < i < stroke.end_frame or i not in points:
+                    continue
+                if abs(stroke.raw_impact_frame-i) > max(2, round(seq.fps * .18)):
+                    continue
+                wrist = seq.frames[i].point(f"{stroke.active_side}_wrist")
+                if wrist:
+                    distance = np.hypot(wrist.x*seq.width-points[i].x, wrist.y*seq.height-points[i].y)
+                    if distance <= .11*min(seq.width, seq.height):
+                        candidates.append((distance, i, number, n))
+    swings = []
+    for _, i, number, n in sorted(candidates):
+        stroke = strokes_by_player[number][n]
+        if i in track.contacts or stroke.impact_source == "ball_contact":
+            continue
+        track.contacts[i] = number
+        stroke.impact_frame = i
+        stroke.impact_source = "ball_contact"
+        stroke.phases = {"backswing": (stroke.start_frame, i-1), "impact": (i, i),
+                         "follow_through": (i+1, stroke.end_frame)}
+        before, after = [sequences[number].frames[j].point(f"{stroke.active_side}_wrist")
+                         for j in (i-1, i+1)]
+        if before and after:
+            swings.append(before.y - after.y)
+    return swings

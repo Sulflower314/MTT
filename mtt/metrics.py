@@ -112,6 +112,37 @@ def _center_of_mass_series(sequence: PoseSequence, indices: list[int]) -> list[f
     return values
 
 
+def _extended(frame, side):
+    left, right = (_pixel(frame, f"{s}_shoulder") for s in ("left", "right"))
+    hips = [_pixel(frame, f"{s}_hip") for s in ("left", "right")]
+    feet = [_landmark(frame, f"{s}_ankle") for s in ("left", "right")]
+    wrist = _pixel(frame, f"{side}_wrist")
+    hand = _pixel(frame, f"{side}_index")
+    if hand is None:
+        hand = _pixel(frame, f"{side}_pinky")
+    values = {
+        "ankle_angle": _angle(_pixel(frame, f"{side}_knee"), _pixel(frame, f"{side}_ankle"),
+                              _pixel(frame, f"{side}_foot_index")),
+        "wrist_angle": _angle(_pixel(frame, f"{side}_elbow"), wrist, hand),
+        "shoulder_tilt": _angle_difference(_line_angle(left, right), 0),
+        "trunk_lean": math.nan, "center_of_mass_x": math.nan, "stance_width": math.nan,
+        "impact_offset_x": math.nan, "impact_offset_y": math.nan,
+    }
+    if all(p is not None for p in feet):
+        values["stance_width"] = abs(feet[0][0] - feet[1][0])
+    if all(p is not None for p in hips):
+        hip = (hips[0] + hips[1]) / 2
+        values["center_of_mass_x"] = hip[0] / (frame.width or 1)
+        if left is not None and right is not None:
+            shoulder = (left + right) / 2
+            values["trunk_lean"] = _angle_difference(_line_angle(hip, shoulder), 90)
+            if wrist is not None:
+                offset = wrist - (hip + shoulder) / 2
+                values["impact_offset_x"] = offset[0] / (frame.width or 1)
+                values["impact_offset_y"] = offset[1] / (frame.height or 1)
+    return values
+
+
 def _interpolate(values):
     # 较长遮挡时整项缺测，避免将不可见关节算作零度。
     valid = np.flatnonzero(np.isfinite(values))
@@ -136,7 +167,15 @@ def compute_stroke_metrics(sequence: PoseSequence, stroke: Stroke) -> StrokeMetr
         "wrist_speed": _wrist_speed_series(sequence, indices, side),
         "center_of_mass_y": _center_of_mass_series(sequence, indices),
     }
+    for i in indices:
+        for key, value in _extended(sequence.frames[i], side).items():
+            raw.setdefault(key, []).append(float(value))
     features = {k: v for k, values in raw.items() if (v := _interpolate(values))}
+    lateral = features.get("center_of_mass_x")
+    # 击球帧没有观测时，不把插值当作关节实测角度。
+    impact = {key: raw[key][p-a] if key in features and math.isfinite(raw[key][p-a]) else None
+              for key in ("trunk_lean", "shoulder_tilt", "stance_width", "ankle_angle",
+                          "impact_offset_x", "impact_offset_y", "wrist_angle")}
     elbow = features.get("elbow_angle")
     knee = features.get("knee_angle")
     twist = features.get("shoulder_hip_twist")
@@ -154,6 +193,8 @@ def compute_stroke_metrics(sequence: PoseSequence, stroke: Stroke) -> StrokeMetr
         knee_angle_impact=knee[p-a] if knee else None,
         knee_angle_range=max(knee) - min(knee) if knee else None,
         feature_series=features,
+        lateral_excursion=max(lateral) - min(lateral) if lateral else None,
+        **impact,
     )
 
 

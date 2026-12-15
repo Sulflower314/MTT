@@ -41,6 +41,8 @@ THRESHOLDS = {
     "elbow_angle": 8.0, "shoulder_hip_twist": 8.0, "wrist_speed": 0.15,
     "backswing_to_impact_seconds": 0.08, "center_of_mass_y": 0.04,
     "center_of_mass_excursion": 0.04, "knee_angle": 8.0,
+    "trunk_lean": 7, "shoulder_tilt": 6, "stance_width": .06, "center_of_mass_x": .04,
+    "ankle_angle": 10, "impact_offset_x": .06, "impact_offset_y": .05, "wrist_angle": 12,
 }
 
 
@@ -92,9 +94,9 @@ def dtw_compare(stroke_features: Any, reference_features: Any, *,
         values = np.column_stack([features[name] for name in names]).astype(float)
         if not np.isfinite(values).all() or values.shape[1] != len(names):
             raise ValueError("DTW 需要有限、等长的一维特征序列")
-        if "center_of_mass_y" in names:
-            j = names.index("center_of_mass_y")
-            values[:, j] -= values[0, j]
+        for j, name in enumerate(names):
+            if name in ("center_of_mass_y", "center_of_mass_x"):
+                values[:, j] -= values[0, j]
         return values
 
     a, b = matrix(first), matrix(second)
@@ -158,6 +160,14 @@ def generate_suggestions(
     distances = _comparison_distances(comparison)
     suggestions: list[str] = []
     messages = {
+        "trunk_lean": "复看身体前倾幅度，注意保持平衡。",
+        "shoulder_tilt": "对照参考动作检查肩线是否过度倾斜。",
+        "stance_width": "复看两脚间距和还原步。",
+        "center_of_mass_x": "比较髋部横移节奏，注意重心随步法转移。",
+        "ankle_angle": "检查持拍侧脚踝屈伸与蹬地时机。",
+        "impact_offset_x": "检查手腕与身体的横向间距。",
+        "impact_offset_y": "对照参考动作调整击球高度。",
+        "wrist_angle": "检查前臂与手腕的衔接，留意拍面稳定性。",
         "elbow_angle": "肘角与标准动作差异较大，注意引拍时保持合理屈肘并在击球前稳定小臂。",
         "shoulder_hip_twist": "肩髋扭转差异较大，练习转腰带动肩线，避免只用手臂完成击球。",
         "wrist_speed": "手腕速度与标准动作差异较大，注意放松手腕并在击球瞬间加速。",
