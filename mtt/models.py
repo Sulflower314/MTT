@@ -4,6 +4,50 @@ import math
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Optional
 
+Point = tuple[float, float]
+Rect = tuple[float, float, float, float]  # 原图像素 x1, y1, x2, y2
+
+
+@dataclass
+class CourtGeometry:
+    width: int
+    height: int
+    table_polygon: tuple[Point, ...] = ()
+    table_bbox: Rect | None = None
+    table_y: float | None = None
+    net_x: float | None = None
+    net_top_y: float | None = None
+    net_posts: tuple[Point, ...] = ()  # 两根网柱顶点
+    confidence: float = 0.0
+    orientation: Literal["side", "end"] = "side"
+    player_zones: tuple[Rect, ...] = ()
+    ball_envelope: Rect | None = None
+    source: str = "fallback"
+
+
+@dataclass
+class PlayerClothingProfile:
+    """仅在内存保留归一化上衣和下装直方图。"""
+    upper: Any = None
+    lower: Any = None
+    samples: int = 0
+    locked: bool = False
+
+
+@dataclass
+class BallDiagnostics:
+    total_frames: int = 0
+    detected_frames: int = 0
+    envelope_rejected: int = 0
+    static_rejected: int = 0
+    body_rejected: int = 0
+    action_rejected: int = 0
+    roi_recovered: int = 0
+
+    @property
+    def detection_rate(self) -> float:
+        return self.detected_frames / self.total_frames if self.total_frames else 0.0
+
 
 @dataclass(frozen=True)
 class ComputeConfig:
@@ -21,8 +65,35 @@ class ComputeConfig:
     use_pipeline: bool = True
     ball_backend: str = "auto"
     ball_weights: str | None = None
+    # None 让内置 GPU 后端按本地优先级选权重，自定义工厂仍可无参调用。
+    pose_imgsz: int = 960
+    pose_conf: float = 0.35
+    ball_imgsz: int = 1280
+    ball_conf: float = 0.15
+    smooth_landmarks: bool = True
+    refine_pose: bool = False
+    max_players: int = 2
+    court_roi: Rect | None = None
+    ball_roi_zoom: bool = True
+    preview_ids: tuple[int, ...] = ()
 
     def __post_init__(self):
+        for size in (self.pose_imgsz, self.ball_imgsz):
+            if type(size) is not int or size < 32:
+                raise ValueError("推理尺寸必须是至少 32 的整数")
+        for conf in (self.pose_conf, self.ball_conf):
+            if not 0 <= conf <= 1:
+                raise ValueError("检测置信度必须在 0 到 1 之间")
+        if type(self.max_players) is not int or self.max_players < 1:
+            raise ValueError("max_players 必须为正整数")
+        if (any(type(i) is not int or i < 1 for i in self.preview_ids)
+                or len(set(self.preview_ids)) != len(self.preview_ids)
+                or len(self.preview_ids) > self.max_players):
+            raise ValueError("首帧编号须为不同的正整数，数量不能超过人数上限")
+        if self.court_roi is not None:
+            x1, y1, x2, y2 = self.court_roi
+            if not (0 <= x1 < x2 < math.inf and 0 <= y1 < y2 < math.inf):
+                raise ValueError("球台区域须按左上、右下填写有效像素坐标")
         if type(self.batch_size) is not int or not 1 <= self.batch_size <= 64:
             raise ValueError("batch_size 必须为 1 到 64 的整数")
         if self.ball_backend != "auto":
@@ -162,6 +233,7 @@ class BallTrack:
     spin: str = "unknown"
     spin_reason: str = "连续观测不足"
     calibration: dict = field(default_factory=dict)
+    diagnostics: BallDiagnostics = field(default_factory=BallDiagnostics)
 
 
 @dataclass
@@ -191,6 +263,7 @@ class AnalysisReport:
     comparisons: list[Optional[ComparisonResult]] = field(default_factory=list)
     players: list[PlayerReport] = field(default_factory=list)
     ball: BallTrack | None = None
+    court: CourtGeometry | None = None
 
 
 def dataclass_to_dict(value: Any) -> Any:

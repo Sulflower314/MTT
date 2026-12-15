@@ -132,7 +132,24 @@ def overview(report):
     for key in ("pose_fallback", "ball_fallback"):
         if key in info:
             lines.append(info[key])
+    if report.court:
+        court = report.court
+        source = {"manual": "手动校正", "auto": "自动识别", "fallback": "默认布局"}.get(
+            court.source, court.source)
+        view = "左右对打" if court.orientation == "side" else "远近对打"
+        lines.append(f"球台与球网 · {source} · {view} · 置信度 {court.confidence:.0%}")
+        if court.confidence < .5:
+            lines.append("台网定位置信度较低，请预览并校正台面范围。")
+        locked = [str(p.player_id) for p in report.players if p.metadata.get("clothing_locked")]
+        if locked:
+            lines.append("衣着模板已锁定球员 " + "、".join(locked))
     ball = report.ball
+    if ball is not None and ball.diagnostics.total_frames:
+        d = ball.diagnostics
+        lines.append(f"球检出率 {d.detection_rate:.1%}（实测 {d.detected_frames}/{d.total_frames} 帧）"
+                     f" · ROI 放大找回 {d.roi_recovered} 帧")
+        lines.append(f"候选剔除 · 包络外 {d.envelope_rejected} · 静态 {d.static_rejected}"
+                     f" · 人体 {d.body_rejected} · 动作无关 {d.action_rejected}")
     if ball is None:
         lines.append("未开启球追踪。")
     elif ball.speed_px_s is None:
@@ -146,7 +163,8 @@ def overview(report):
             lines.append(f"过网 {len(heights)} 次 · 球心相对网顶平均高度约 {sum(heights)/len(heights):.1f} cm")
         lines.append(f"弹台 {len(ball.bounces)} 次 · 触拍校核 {len(ball.contacts)} 次")
         if ball.calibration["estimated"]:
-            source = "画面横边" if ball.calibration["source"] == "edge" else "画面比例"
+            source = {"edge": "画面横边", "auto": "台网自动识别",
+                      "manual": "部分手动标定"}.get(ball.calibration["source"], "画面比例")
             lines.append(f"参考线含{source}估值，速度与高度仅供参考，建议用侧视视频手动标定。")
     return lines
 
@@ -311,7 +329,10 @@ def export_report(report: AnalysisReport, out_dir: str | Path) -> dict[str, Path
         "chart": chart_path,
     }
     report.output_files.update({key: str(value) for key, value in files.items()})
-    json_path.write_text(json.dumps(_json_value(report), ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
+    data = _json_value(report)
+    if report.ball is not None:
+        data["ball"]["diagnostics"]["detection_rate"] = report.ball.diagnostics.detection_rate
+    json_path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
     return files
 
 

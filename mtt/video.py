@@ -130,7 +130,26 @@ def make_synthetic_video(path, sequence: PoseSequence, opponent=None) -> Path:
     return path
 
 
-def _draw_player(image, pose, number, label, scale):
+def draw_court(image, court):
+    """预览和导出共享同一组台网像素坐标。灰色表示低置信度。"""
+    if court is None:
+        return
+    unit = max(1, round(min(image.shape[:2]) / 480))
+    color = (245, 210, 80) if court.confidence >= .5 else (155, 155, 155)
+    if court.table_polygon:
+        polygon = np.rint(court.table_polygon).astype(np.int32)
+        cv2.polylines(image, [polygon], True, color, unit, cv2.LINE_AA)
+    if len(court.net_posts) == 2:
+        a, b = np.rint(court.net_posts).astype(np.int32)
+        cv2.line(image, a, b, (85, 207, 255), unit+1, cv2.LINE_AA)
+        for x, y in (a, b):
+            if court.table_y is not None and court.net_top_y is not None:
+                base = y + round(court.table_y - court.net_top_y)
+                cv2.line(image, (x, y), (x, base), color, unit, cv2.LINE_AA)
+            cv2.circle(image, (x, y), 2*unit, color, -1, cv2.LINE_AA)
+
+
+def _draw_player(image, pose, number, label, scale, locked=False):
     from .metrics import elbow_angle
 
     _skeleton(image, pose)
@@ -142,7 +161,7 @@ def _draw_player(image, pose, number, label, scale):
     x, y, a, b = cv2.boundingRect(np.array(visible, np.int32))
     color = ((93, 243, 204), (252, 200, 95), (160, 148, 255))[(number-1) % 3]
     cv2.rectangle(image, (x-7, y-7), (x+a+7, y+b+7), color, 1)
-    text = f"P{number}"
+    text = f"P{number}" + (" LOCK" if locked else "")
     if label:
         n, stroke = label
         phase = next((key for key, (lo, hi) in stroke.phases.items()
@@ -178,7 +197,8 @@ def _draw_ball(image, points, events, i, scale):
 
 
 def write_annotated_video(input_path, output_path, sequence, strokes, *,
-                          sequences=None, strokes_by_player=None, ball=None, use_pipeline=True) -> Path:
+                          sequences=None, strokes_by_player=None, ball=None, use_pipeline=True,
+                          court=None, locked_players=()) -> Path:
     path = Path(output_path)
     if path.resolve() == Path(input_path).resolve():
         raise ValueError("标注视频不能覆盖输入视频")
@@ -207,8 +227,10 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
             cv2.rectangle(image, (0, 0), (w, round(55 * scale)), (50, 40, 25), -1)
             cv2.putText(image, text, (10, round(38 * scale)), cv2.FONT_HERSHEY_SIMPLEX,
                         scale, (240, 255, 243), max(1, round(scale * 2)), cv2.LINE_AA)
+            draw_court(image, court)
             for key, seq in sequences.items():
-                _draw_player(image, seq.frames[i], key, labels.get((key, i)), scale)
+                _draw_player(image, seq.frames[i], key, labels.get((key, i)), scale,
+                             key in locked_players)
             _draw_ball(image, points, events, i, scale)
             return image
 

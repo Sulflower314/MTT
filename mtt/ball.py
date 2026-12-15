@@ -1,7 +1,10 @@
-"""侧视乒乓球追踪与二维运动估计，所有点均用像素坐标。"""
+"""乒乓球追踪与二维运动估计，所有点均用像素坐标。"""
 
 import math
-from dataclasses import dataclass
+from collections import deque
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Protocol
 from zipfile import BadZipFile, ZipFile
@@ -9,7 +12,7 @@ from zipfile import BadZipFile, ZipFile
 import cv2
 import numpy as np
 
-from .models import BallPoint, BallTrack
+from .models import BallDiagnostics, BallPoint, BallTrack, ComputeConfig
 from .runtime import load_yolo, predict_yolo
 from .video import read_video
 
@@ -62,22 +65,175 @@ class BatchBallDetector(BallDetector, Protocol):
     def detect_batch(self, images: list[np.ndarray]) -> list[list[tuple[float, float]]]: ...
 
 
+DEFAULT_BALL_MODEL = Path(__file__).resolve().parents[1] / "models" / "tt_ball_yolo.pt"
+_STATIC_RADIUS = 2.5
+_MAX_MISSING = 4
+
+
+class _MotionHistory:
+    """用画面多处角点估计镜头平移，再对齐最近两帧。"""
+
+    def __init__(self):
+        self.frames = deque(maxlen=2)
+        self.small = None
+        self.offset = (0., 0.)
+        self.mask = None
+        self.brighter = None
+        self.lookahead = None
+
+    @staticmethod
+    def _small(gray):
+        h, w = gray.shape
+        scale = min(1., 320 / max(h, w))
+        return cv2.resize(gray, (max(1, round(w*scale)), max(1, round(h*scale))),
+                          interpolation=cv2.INTER_AREA)
+
+    @staticmethod
+    def _aligned(gray, dx, dy):
+        if abs(dx) + abs(dy) < .25:
+            return gray
+        h, w = gray.shape
+        return cv2.warpAffine(gray, np.float32([[1, 0, dx], [0, 1, dy]]), (w, h),
+                              borderMode=cv2.BORDER_REPLICATE)
+
+    def update(self, image, following=None):
+        if self.lookahead is not None and self.lookahead[0] is image:
+            _, gray, small, (dx, dy) = self.lookahead
+        else:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            small = self._small(gray)
+            if self.frames and self.frames[-1][0].shape != gray.shape:
+                self.__init__()
+            dx, dy = self._translation(self.small, small)
+        self.lookahead = None
+        self.small = small
+        h, w = gray.shape
+        sx, sy = w/small.shape[1], h/small.shape[0]
+        ox, oy = self.offset
+        self.offset = ox + dx*sx, oy + dy*sy
+        self.mask = self.brighter = previous_brighter = None
+        # 离线使用以当前帧为中心的相邻差分，流式接口无后帧时保留因果差分。
+        history = [self.frames[-1]] if following is not None and self.frames else self.frames
+        for previous, (px, py) in history:
+            previous = self._aligned(previous, self.offset[0]-px, self.offset[1]-py)
+            changed = cv2.absdiff(gray, previous) > 16
+            self.mask = changed if self.mask is None else self.mask & changed
+            if following is not None:
+                previous_brighter = cv2.subtract(gray, previous) > 16
+        if following is not None:
+            future = cv2.cvtColor(following, cv2.COLOR_BGR2GRAY)
+            if future.shape == gray.shape:
+                future_small = self._small(future)
+                shift = self._translation(small, future_small)
+                self.lookahead = following, future, future_small, shift
+                future = self._aligned(future, -shift[0]*sx, -shift[1]*sy)
+                if previous_brighter is None:
+                    self.mask = cv2.absdiff(gray, future) > 16
+                else:
+                    self.mask &= cv2.absdiff(gray, future) > 16
+                    self.brighter = previous_brighter, cv2.subtract(gray, future) > 16
+        self.frames.append((gray, self.offset))
+        return self.mask
+
+    @staticmethod
+    def _translation(previous, current):
+        if previous is None or min(current.shape) < 16:
+            return 0., 0.
+        h, w = current.shape
+        cells = []
+        for row in range(3):
+            for col in range(4):
+                x, y = col*w//4, row*h//3
+                region = previous[y:(row+1)*h//3, x:(col+1)*w//4]
+                corners = cv2.goodFeaturesToTrack(region, 8, .04, 7)
+                if corners is not None:
+                    cells.append(corners + np.float32([x, y]))
+        if not cells:
+            return 0., 0.
+        corners = np.concatenate(cells)
+        tracked, status, _ = cv2.calcOpticalFlowPyrLK(previous, current, corners, None,
+                                                      winSize=(15, 15), maxLevel=1)
+        if tracked is None:
+            return 0., 0.
+        valid = status.ravel() == 1
+        locations = corners.reshape(-1, 2)[valid]
+        shifts = tracked.reshape(-1, 2)[valid] - locations
+        if len(shifts) < 8:
+            return 0., 0.
+        median = np.median(shifts, axis=0)
+        agreeing = np.linalg.norm(shifts - median, axis=1) < .8
+        if agreeing.sum() < max(8, .6*len(shifts)):
+            return 0., 0.
+        cells = (locations[agreeing] * (4/w, 3/h)).astype(int)
+        if len(set(map(tuple, cells))) < 4:
+            return 0., 0.
+        dx, dy = np.median(shifts[agreeing], axis=0)
+        return (float(dx), float(dy)) if math.hypot(dx, dy) >= .35 else (0., 0.)
+
+
+def _bright_streaks(image, brighter):
+    """收集比相邻两帧亮的白色球心和横向曝光拖影。"""
+    if brighter is None:
+        return []
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    blue, green, red = cv2.split(image)
+    color_range = cv2.subtract(cv2.max(cv2.max(blue, green), red),
+                               cv2.min(cv2.min(blue, green), red))
+    white = (gray >= 165) & (color_range <= 75)
+    previous, following = brighter
+    overlap = previous & following
+    # 压缩会在细拖影中留下小孔，闭运算连接同一条亮斑。
+    mask = cv2.morphologyEx(np.uint8(white), cv2.MORPH_CLOSE, np.ones((3, 5), np.uint8))
+    contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    h, w = gray.shape
+    candidates = []
+    for contour in contours:
+        x, y, a, b = cv2.boundingRect(contour)
+        if not (3 <= b <= max(20, .045*h) and 3 <= a <= max(100, .18*w) and .55 <= a/b <= 8):
+            continue
+        area = cv2.contourArea(contour)
+        if area < .28*a*b:
+            continue
+        box = np.s_[y:y+b, x:x+a]
+        shared = np.mean(white[box] & overlap[box])
+        if shared < .08:
+            # 相邻拖影重叠时，分别检查拖影两端在前后帧中的亮度变化。
+            if a/b < 1.8 or min(np.mean(white[box] & previous[box]),
+                                np.mean(white[box] & following[box])) < .1:
+                continue
+        moments = cv2.moments(contour)
+        score = area/(a*b) + gray[box].mean()/255 + shared
+        candidates.append((score, (moments["m10"]/area, moments["m01"]/area)))
+    # 曝光拖影会混入背景颜色，在亮度增量上找细长、近水平的运动轮廓。
+    movement = cv2.morphologyEx(np.uint8(overlap), cv2.MORPH_OPEN, np.ones((3, 5), np.uint8))
+    movement = cv2.morphologyEx(movement, cv2.MORPH_CLOSE, np.ones((3, 7), np.uint8))
+    for contour in cv2.findContours(movement, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, a, b = cv2.boundingRect(contour)
+        if not (.012*w <= a <= .11*w and 3 <= b <= .04*h and 1.6*b <= a <= 14*b):
+            continue
+        area = cv2.contourArea(contour)
+        if area < .28*a*b or gray[y:y+b, x:x+a].mean() < 70:
+            continue
+        candidates.append((3 + area/(a*b), (x+.5*a, y+.5*b)))
+    return [xy for _, xy in sorted(candidates, reverse=True)[:12]]
+
+
 class MotionDetector:
     device = "cpu"
 
     def __init__(self):
-        self.previous = None
+        self._motion = _MotionHistory()
+        self._static_rejected = 0
 
-    def detect(self, image):
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        previous, self.previous = self.previous, gray
-        if previous is None:
+    def detect(self, image, following=None):
+        motion_mask = self._motion.update(image, following)
+        self._static_rejected = 0
+        if motion_mask is None:
             return []
-        diff = cv2.absdiff(gray, previous)
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
         orange = cv2.inRange(hsv, (5, 105, 165), (33, 255, 255))
         white = cv2.inRange(hsv, (0, 0, 195), (179, 70, 255))
-        h, w = gray.shape
+        h, w = motion_mask.shape
         candidates = []
         contours = (c for mask in (orange, white)
                     for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0])
@@ -89,10 +245,11 @@ class MotionDetector:
             circularity = 4*math.pi*area / max(1, cv2.arcLength(contour, True)**2)
             if circularity < .55 or area < .32*a*b:
                 continue
-            motion = diff[y:y+b, x:x+a] > 16
-            if motion.mean() < .12:
+            motion = motion_mask[y:y+b, x:x+a].mean()
+            if motion < .12:
+                self._static_rejected += 1
                 continue
-            score = circularity + .3*motion.mean() + .15*(orange[y:y+b, x:x+a].mean()/255)
+            score = circularity + .3*motion + .15*(orange[y:y+b, x:x+a].mean()/255)
             candidates.append((score, x+(a-1)/2, y+(b-1)/2))
         return [(x, y) for _, x, y in sorted(candidates, reverse=True)]
 
@@ -106,12 +263,14 @@ def _weights(weights, label):
 class YoloBallDetector:
     device = "gpu"
 
-    def __init__(self, weights=None, use_fp16=True):
+    def __init__(self, weights=None, use_fp16=True, *, imgsz=None, conf=None):
         path = _weights(weights, "YOLO")
         if path.suffix.lower() != ".pt":
             raise RuntimeError("YOLO 球检测需要 .pt 权重")
         self.model = load_yolo(path, "detect")
         self.fp16_active = use_fp16
+        self.options = {key: value for key, value in (("imgsz", imgsz), ("conf", conf))
+                        if value is not None}
         names = self.model.names
         self.single = len(names) == 1
         self.classes = [i for i, name in names.items()
@@ -125,10 +284,20 @@ class YoloBallDetector:
     def detect_batch(self, images):
         if not images:
             return []
-        results = predict_yolo(self.model, images, self.fp16_active, classes=self.classes)
-        if hasattr(self.model, "predictor"):
-            self.fp16_active = bool(self.model.predictor.model.fp16)
+        results = predict_yolo(self.model, images, self.fp16_active, classes=self.classes,
+                               **self.options)
+        predictor = getattr(self.model, "predictor", None)
+        if predictor is not None:
+            self.fp16_active = bool(predictor.model.fp16)
         return [self._centers(image, result) for image, result in zip(images, results, strict=True)]
+
+    def detect_roi(self, image, center):
+        h, w = image.shape[:2]
+        a, b = min(w, 384), min(h, 384)
+        x = min(max(round(center[0]) - a//2, 0), w-a)
+        y = min(max(round(center[1]) - b//2, 0), h-b)
+        crop = cv2.resize(image[y:y+b, x:x+a], (a*2, b*2), interpolation=cv2.INTER_LINEAR)
+        return [(x+u/2, y+v/2) for u, v in self.detect(crop)]
 
     def _centers(self, image, result):
         if result.boxes is None:
@@ -296,6 +465,7 @@ def _auto_backend(weights):
 
 def create_detector(config, info, factory=None):
     name = config.ball_backend
+    weights = config.ball_weights
     if factory is not None:
         detector = factory()
         name = type(detector).__name__
@@ -303,18 +473,20 @@ def create_detector(config, info, factory=None):
         if name == "auto":
             if config.mode in ("cpu", "api") or config.ball_device == "cpu":
                 name = "motion_cpu"
-            elif not config.ball_weights:
+            elif not weights and not DEFAULT_BALL_MODEL.is_file():
                 name = "motion_cpu"
-                info["ball_fallback"] = "未指定 ball_weights，使用 CPU 帧差检测"
+                info["ball_fallback"] = "未找到本地 tt_ball_yolo.pt 或指定的 ball_weights，使用 CPU 帧差检测"
             else:
-                name = _auto_backend(config.ball_weights)
+                weights = weights or DEFAULT_BALL_MODEL
+                name = _auto_backend(weights)
         if name in ("yolo_ball_gpu", "tracknet_gpu"):
-            _weights(config.ball_weights, name)
+            _weights(weights, name)
             if config.mode in ("cpu", "api") or config.ball_device == "cpu":
                 raise RuntimeError("GPU 球检测需要 gpu 或 hybrid 模式及非 CPU 球设备")
-            if not info["gpu_status"]["cuda"]:
+            if not info.get("gpu_status", {}).get("cuda"):
                 raise RuntimeError("球检测需要 CUDA")
-            detector = _DETECTORS[name](weights=config.ball_weights, use_fp16=config.use_fp16)
+            options = dict(imgsz=config.ball_imgsz, conf=config.ball_conf) if name == "yolo_ball_gpu" else {}
+            detector = _DETECTORS[name](weights=weights, use_fp16=config.use_fp16, **options)
         else:
             detector = _DETECTORS[name]()
     info.update(ball_backend=name, ball_device=getattr(detector, "device", "cpu"))
@@ -376,6 +548,7 @@ class BallTracker:
         self.fps = fps
         self.table = table or TableConfig()
         self.points = []
+        self.diagnostics = BallDiagnostics()
 
     def update(self, index, image, candidates):
         if index == 0:
@@ -385,17 +558,516 @@ class BallTracker:
         point = self.filter.update(index, candidates)
         if point:
             self.points.append(point)
+        self.diagnostics.total_frames += 1
 
     def finish(self):
-        return _confirmed_track(self.points, self.fps, self.height, self.calibration)
+        track = _confirmed_track(self.points, self.fps, self.height, self.calibration)
+        self.diagnostics.detected_frames = sum(not p.predicted for p in track.points)
+        track.diagnostics = self.diagnostics
+        return track
 
 
-def track_ball(path, sequence, table=None, detector=None):
-    tracker = BallTracker(sequence.fps, table)
-    detector = detector or MotionDetector()
-    for i, _, image in read_video(path):
-        tracker.update(i, image, detector.detect(image))
-    return tracker.finish()
+def _court_calibration(table, court, width, height, image):
+    if court is None or (court.confidence < .5 and court.source != "manual"):
+        return (table or TableConfig()).resolve(width, height, image)
+    table = table or TableConfig()
+    length = None
+    if court.table_bbox and court.orientation == "side":
+        x1, _, x2, _ = court.table_bbox
+        if 0 < x1 < x2 < width-1:
+            length = x2-x1
+    top = court.net_top_y
+    surface = table.table_y if table.table_y is not None else court.table_y
+    if top is not None and (top < 0 or (surface is not None and top >= surface)):
+        top = None
+    geometry = TableConfig(court.net_x if court.net_x and 0 < court.net_x < width else None,
+                           top, surface if surface and 0 < surface <= height else None, length)
+    fields = {name: value if value is not None else getattr(geometry, name)
+              for name, value in vars(table).items()}
+    if fields["net_top_y"] is not None and table.net_top_y is None and fields["table_y"] is None:
+        fields["net_top_y"] = None
+    result = TableConfig(**fields).resolve(width, height, image)
+    if any(value is None for value in vars(table).values()):
+        result.update(estimated=court.source != "manual" or result["estimated"], source=court.source)
+    return result
+
+
+def _net_line(court, calibration):
+    if court is not None and court.orientation == "end" and len(court.net_posts) == 2:
+        (x, y), (u, v) = court.net_posts
+        if abs(u-x) > 1:
+            slope = (v-y)/(u-x)
+            return lambda a, b: b-y-slope*(a-x)
+    net = calibration["net_x"]
+    return lambda x, y: x-net
+
+
+def _segment_distance(xy, a, b):
+    dx, dy = b[0]-a[0], b[1]-a[1]
+    length = dx*dx + dy*dy
+    if not length:
+        return math.dist(xy, a)
+    t = ((xy[0]-a[0])*dx + (xy[1]-a[1])*dy) / length
+    t = max(0., min(1., t))
+    return math.hypot(xy[0]-a[0]-t*dx, xy[1]-a[1]-t*dy)
+
+
+class _PlayerRegions:
+    """预计算挥拍时间段，并按当前姿态检查躯干、腿和持拍侧。"""
+
+    def __init__(self, players, court, size, net_line, fps):
+        self.w, self.h = size
+        self.scale = min(size)
+        self.frames = []
+        self.windows = []
+        self.corridor = None
+        self.net_line = net_line
+        centers = []
+        for sequence in players.values():
+            poses = {frame.frame_index: frame for frame in sequence.frames if frame.landmarks}
+            self.frames.append(poses)
+            self.windows.append(self._action_windows(poses, fps))
+            points = [self._pixel(pose, "left_hip") or self._pixel(pose, "left_shoulder")
+                      for pose in poses.values()]
+            points = [point for point in points if point is not None]
+            if points:
+                centers.append(np.median(points, axis=0))
+        self.flight_margin = max(4, round(.8*fps))
+        reliable = court is not None and (court.source == "manual" or court.confidence >= .5)
+        if reliable and len(centers) == 2:
+            sides = [net_line(*center) for center in centers]
+            if min(sides) < 0 < max(sides):
+                reach = .13*self.scale
+                self.corridor = min(sides)-reach, max(sides)+reach
+        self.has_action = self.corridor is not None and all(self.windows)
+
+    def _pixel(self, pose, name):
+        p = pose.point(name)
+        return (p.x*self.w, p.y*self.h) if p else None
+
+    def _action_windows(self, poses, fps):
+        windows = []
+        for side in ("left", "right"):
+            previous = None
+            spans = []
+            for index, pose in sorted(poses.items()):
+                wrist, shoulder = (pose.point(f"{side}_{part}") for part in ("wrist", "shoulder"))
+                if wrist is None or shoulder is None:
+                    previous = None
+                    continue
+                relative = wrist.x-shoulder.x, wrist.y-shoulder.y
+                if previous is not None:
+                    last, position = previous
+                    if 0 < index-last <= 2 and math.dist(position, relative)*fps/(index-last) >= .45:
+                        lo, hi = index-max(2, round(.12*fps)), index+max(2, round(.18*fps))
+                        if spans and lo <= spans[-1][1]:
+                            spans[-1] = spans[-1][0], hi, side
+                        else:
+                            spans.append((lo, hi, side))
+                previous = index, relative
+            windows.extend(spans)
+        return windows
+
+    def frame(self, index):
+        regions = []
+        in_action = False
+        for frames, windows in zip(self.frames, self.windows):
+            active = {side for lo, hi, side in windows if lo-2 <= index <= hi+2}
+            in_action |= any(lo-self.flight_margin <= index <= hi+self.flight_margin
+                             for lo, hi, _ in windows)
+            pose = frames.get(index)
+            if pose is None:
+                continue
+            torso = [self._pixel(pose, name) for name in
+                     ("left_shoulder", "right_shoulder", "right_hip", "left_hip")]
+            torso = [point for point in torso if point is not None]
+            hull = cv2.convexHull(np.float32(torso)) if len(torso) >= 3 else None
+            legs, wrists = [], []
+            for side in ("left", "right"):
+                joints = [self._pixel(pose, f"{side}_{part}") for part in ("hip", "knee", "ankle")]
+                legs.extend((a, b) for a, b in zip(joints, joints[1:]) if a is not None and b is not None)
+                wrist = self._pixel(pose, f"{side}_wrist")
+                elbow = self._pixel(pose, f"{side}_elbow")
+                if wrist is not None:
+                    wrists.append((wrist, elbow if side in active else None))
+            regions.append((hull, legs, wrists))
+        return regions, in_action
+
+    def reject(self, xy, frame_regions):
+        regions, in_action = frame_regions
+        protected = False
+        for hull, legs, wrists in regions:
+            near_wrist = False
+            for wrist, elbow in wrists:
+                reach = math.dist(xy, wrist)
+                if reach <= max(7, .052*self.scale):
+                    near_wrist = True
+                elif elbow is not None and reach <= .13*self.scale:
+                    dx, dy = wrist[0]-elbow[0], wrist[1]-elbow[1]
+                    dot = (xy[0]-wrist[0])*dx + (xy[1]-wrist[1])*dy
+                    near_wrist |= dot > .35*reach*math.hypot(dx, dy)
+            protected |= near_wrist
+            in_torso = hull is not None and cv2.pointPolygonTest(hull, xy, True) >= -.012*self.scale
+            in_legs = any(_segment_distance(xy, a, b) <= .025*self.scale for a, b in legs)
+            if (in_torso or in_legs) and not near_wrist:
+                return "body_rejected", protected
+        if self.corridor is not None and not protected:
+            lo, hi = self.corridor
+            if not lo <= self.net_line(*xy) <= hi or (self.has_action and not in_action):
+                return "action_rejected", protected
+        return None, protected
+
+
+def _envelope(court, width, height, player_count):
+    if court is None or court.ball_envelope is None:
+        return 0, 0, width, height
+    x1, y1, x2, y2 = court.ball_envelope
+    if court.source != "manual" and court.confidence < .5:
+        x1, y1, x2, y2 = x1-.12*width, y1-.16*height, x2+.12*width, y2+.16*height
+    if player_count < 2 and court.table_bbox is not None:
+        left, _, right, _ = court.table_bbox
+        if left <= .04*width:
+            x1 = 0
+        if right >= .96*width:
+            x2 = width
+    return max(0, x1), max(0, y1), min(width, x2), min(height, y2)
+
+
+class _CandidateFilter:
+    def __init__(self, bounds, regions, diagnostics):
+        self.bounds = bounds
+        self.regions = regions
+        self.diagnostics = diagnostics
+        self.recent = deque(maxlen=3)
+
+    def frame(self, index, image, motion):
+        self.h, self.w = image.shape[:2]
+        self.motion = motion
+        self.frame_regions = self.regions.frame(index)
+        self.seen = []
+        self.accepted = []
+
+    def add(self, points, *, rank=0, roi=False, moving=False, near=None):
+        ox, oy = self.motion.offset
+        x1, y1, x2, y2 = self.bounds
+        for j, (x, y) in enumerate(points):
+            xy = float(x), float(y)
+            if not (x1 <= x < min(self.w, x2) and y1 <= y < min(self.h, y2)):
+                self.diagnostics.envelope_rejected += 1
+                continue
+            if near is not None and not near(xy):
+                continue
+            if any(math.dist(xy, candidate[0]) < _STATIC_RADIUS for candidate in self.accepted):
+                continue
+            stable = x-ox, y-oy
+            recurrent = any(math.dist(stable, point) < _STATIC_RADIUS
+                            for previous in self.recent for point in previous)
+            self.seen.append(stable)
+            if (recurrent or not self.recent or self.motion.brighter is not None) and not moving and self.motion.mask is not None:
+                u, v = round(x), round(y)
+                patch = self.motion.mask[max(0, v-3):v+4, max(0, u-3):u+4]
+                if not patch.size or patch.mean() < .18:
+                    self.diagnostics.static_rejected += 1
+                    continue
+            rejected, protected = self.regions.reject(xy, self.frame_regions)
+            if rejected:
+                setattr(self.diagnostics, rejected, getattr(self.diagnostics, rejected)+1)
+                continue
+            self.accepted.append((xy, min(12, rank+j), protected, roi))
+
+    def finish(self):
+        self.recent.append(self.seen)
+        return self.accepted
+
+
+@dataclass
+class _FlightPoint:
+    point: BallPoint
+    previous: "_FlightPoint | None"
+    score: float
+    count: int
+    heading: int
+    velocity: tuple[float, float] | None
+    acceleration: float
+    traveled: float
+    protected: bool
+    roi: bool
+    start: int
+    turned: bool = False
+
+
+class _FlightSearch:
+    """每帧保留多个球路，按长度、折返和飞行弧线给关联评分。"""
+
+    def __init__(self, width, height, fps, calibration, net_line):
+        self.scale = min(width, height)
+        self.table_y = calibration["table_y"]
+        self.gravity = 9.81*calibration["length_px"]/2.74/fps**2
+        self.speed = max(16., min(.26*self.scale, .36*calibration["length_px"])*30/fps)
+        self.span = calibration["length_px"]
+        self.net_line = net_line
+        self.active = []
+        self.best = None
+        self.rallies = []
+
+    def _predict(self, node, index):
+        dt = index-node.point.frame_index
+        vx, vy = node.velocity
+        return node.point.x+vx*dt, node.point.y+vy*dt+node.acceleration*dt*(dt+1)/2
+
+    def predictions(self, index, width, height):
+        for node in self.active:
+            if node.velocity is not None and 0 < index-node.point.frame_index <= _MAX_MISSING+1:
+                x, y = self._predict(node, index)
+                # 从当前最优分支最近的实测球心重建短时卡尔曼状态，避免串入其他假设。
+                recent = []
+                while node is not None and len(recent) < 5:
+                    recent.append(node.point)
+                    node = node.previous
+                recent.reverse()
+                kalman = BallFilter(width, self.gravity)
+                for p in recent:
+                    kalman.update(p.frame_index, [(p.x, p.y)])
+                if all(b.frame_index == a.frame_index + 1 for a, b in zip(recent, recent[1:])):
+                    for i in range(recent[-1].frame_index + 1, index + 1):
+                        result = kalman.update(i, [])
+                    if result and math.dist((result.x, result.y), (x, y)) < .08*self.scale:
+                        x, y = result.x, result.y
+                if 0 <= x < width and 0 <= y < height:
+                    yield x, y
+
+    def _extend(self, node, point, rank, protected, roi):
+        a = node.point
+        dt = point.frame_index-a.frame_index
+        vx, vy = (point.x-a.x)/dt, (point.y-a.y)/dt
+        speed = math.hypot(vx, vy)
+        if speed > self.speed:
+            return None
+        score = node.score + 2.4 - .075*rank - .32*(dt-1)
+        acceleration = self.gravity
+        turned = node.turned
+        if speed < max(_STATIC_RADIUS, .012*self.span):
+            score -= 2.2
+        if node.velocity is not None:
+            ux, uy = node.velocity
+            side, next_side = self.net_line(a.x, a.y), self.net_line(point.x, point.y)
+            reversal = ux*vx < 0 and ux*vx + uy*vy < 0
+            if (reversal and (node.protected or abs(side) > .39*self.span)
+                    and min(abs(ux), abs(vx)) > _STATIC_RADIUS):
+                # 同半台连续反向常来自球衣商标和手腕交替亮起。
+                if turned or abs(vx) < .02*self.span or (dt > 1 and abs(vx) > 2.5*abs(ux)):
+                    return None
+                turned = True
+                if abs(vy) > max(.05*self.scale, abs(vx)*.75):
+                    return None
+                score -= .45 if node.protected else 1.25
+            elif (uy > 1 and vy < -1 and abs(a.y-self.table_y) < .055*self.scale
+                  and ux*vx > 0 and abs(ux-vx) < max(12., .7*abs(ux))):
+                score -= .25
+            else:
+                predicted = self._predict(node, point.frame_index)
+                error = math.dist(predicted, (point.x, point.y))/dt
+                gate = max(8., .027*self.scale, .7*math.hypot(ux, uy))
+                if error > 1.6*gate:
+                    return None
+                score -= 2.65*error/gate
+                if abs(vx-ux) <= .3*gate and abs((vy-uy)/dt) <= .45*gate:
+                    acceleration = .3*node.acceleration + .7*(vy-uy)/dt
+        else:
+            side, next_side = self.net_line(a.x, a.y), self.net_line(point.x, point.y)
+        heading = node.heading
+        if (side <= 0 < next_side or next_side <= 0 < side) and abs(side-next_side) >= _STATIC_RADIUS:
+            direction = 1 if next_side > side else -1
+            score += 1.1 if heading != direction else .65
+            heading = direction
+            turned = False
+        return _FlightPoint(point, node, score, node.count+1, heading, (vx, vy), acceleration,
+                            node.traveled+speed*dt, protected, roi, node.start, turned)
+
+    def update(self, index, candidates):
+        if self.best is not None and index-self.best.point.frame_index > _MAX_MISSING+1:
+            self.rallies.append(self.best)
+            restart = self.best.point.frame_index+_MAX_MISSING+2
+            self.active = [node for node in self.active if node.start >= restart]
+            self.best = None
+        live = [p for p in self.active if index-p.point.frame_index <= _MAX_MISSING+1]
+        current = []
+        for (x, y), rank, protected, roi in sorted(candidates, key=lambda item: item[1])[:18]:
+            point = BallPoint(index, x, y)
+            extensions = [self._extend(node, point, rank, protected, roi) for node in live]
+            extensions = sorted((node for node in extensions if node is not None),
+                                key=lambda node: node.score, reverse=True)
+            if extensions:
+                current.append(extensions[0])
+                alternate = next((node for node in extensions[1:] if
+                                  math.dist(node.velocity, extensions[0].velocity) >= 3), None)
+                if alternate is not None:
+                    current.append(alternate)
+            current.append(_FlightPoint(point, None, 1-.035*rank, 1, 0, None,
+                                        self.gravity, 0., protected, roi, index))
+        self.active = sorted(current+live, key=lambda p: p.score-.32*(index-p.point.frame_index),
+                             reverse=True)[:36]
+        for node in current:
+            if node.count >= 2 and node.traveled >= 4 and (self.best is None or node.score > self.best.score):
+                self.best = node
+
+    def finish(self, width, height):
+        points, recovered = [], 0
+        for node in self.rallies + ([self.best] if self.best is not None else []):
+            segment, roi = self._finish_rally(node, width, height)
+            points.extend(segment)
+            recovered += roi
+        return points, recovered
+
+    def _finish_rally(self, node, width, height):
+        nodes = []
+        while node is not None:
+            nodes.append(node)
+            node = node.previous
+        nodes.reverse()
+        nodes = self._drop_outliers(nodes)
+        points = []
+        for j, (a, b) in enumerate(zip(nodes, nodes[1:])):
+            points.append(a.point)
+            before = nodes[j-1].point if j else None
+            after = nodes[j+2].point if j+2 < len(nodes) else None
+            points.extend(self._interpolate(a.point, b.point, before, after, width, height))
+        if nodes:
+            points.append(nodes[-1].point)
+        return points, sum(node.roi for node in nodes)
+
+    def _drop_outliers(self, nodes):
+        remove = set()
+        for j, (a, b, c) in enumerate(zip(nodes, nodes[1:], nodes[2:]), start=1):
+            if b.protected:
+                continue
+            p, q, r = a.point, b.point, c.point
+            left, right = q.frame_index-p.frame_index, r.frame_index-q.frame_index
+            if left+right > _MAX_MISSING+1:
+                continue
+            dx, dy = q.x-p.x, q.y-p.y
+            ux, uy = r.x-q.x, r.y-q.y
+            if dy > 1 and uy < -1 and dx*ux >= 0 and abs(q.y-self.table_y) < .055*self.scale:
+                continue
+            t = left/(left+right)
+            smooth = p.x+(r.x-p.x)*t, p.y+(r.y-p.y)*t-self.gravity*left*right/2
+            error = math.dist(smooth, (q.x, q.y))
+            baseline = math.dist((p.x, p.y), (r.x, r.y))
+            if error <= max(7, .027*self.scale, .35*baseline):
+                continue
+            before = nodes[j-2].point if j >= 2 else None
+            after = nodes[j+2].point if j+2 < len(nodes) else None
+            velocity = ((r.x-p.x)/(left+right), (r.y-p.y)/(left+right))
+            if not (before and after):
+                continue
+            if max(math.dist(velocity, ((p.x-before.x)/(p.frame_index-before.frame_index),
+                                        (p.y-before.y)/(p.frame_index-before.frame_index))),
+                   math.dist(velocity, ((after.x-r.x)/(after.frame_index-r.frame_index),
+                                        (after.y-r.y)/(after.frame_index-r.frame_index)))) < max(7, .025*self.scale):
+                remove.add(j)
+        return [node for j, node in enumerate(nodes) if j not in remove]
+
+    def _interpolate(self, a, b, before, after, width, height):
+        gap = b.frame_index-a.frame_index
+        if not 1 < gap <= _MAX_MISSING+1:
+            return []
+        vx, vy = (b.x-a.x)/gap, (b.y-a.y)/gap
+        estimates = []
+        for p, endpoint in ((before, a), (after, b)):
+            if p is None:
+                continue
+            dt = p.frame_index-endpoint.frame_index
+            ux, uy = (p.x-endpoint.x)/dt, (p.y-endpoint.y)/dt
+            ay = 2*(uy-vy)/(dt + (-gap if dt < 0 else gap))
+            if abs(dt) <= _MAX_MISSING+1 and ux*vx >= 0 and abs(ay) <= max(8, 5*self.gravity):
+                estimates.append(ay)
+        ay = float(np.median(estimates)) if estimates else self.gravity
+        points = []
+        for dt in range(1, gap):
+            x, y = a.x+vx*dt, a.y+vy*dt + .5*ay*dt*(dt-gap)
+            if 0 <= x < width and 0 <= y < height:
+                points.append(BallPoint(a.frame_index+dt, x, y, predicted=True))
+        return points
+
+
+def _distinct_frames(frames):
+    """一组近重复画面只保留首帧观测，其余帧号保留给缺口插值。"""
+    previous = None
+    end = 0
+    for index, _, image in frames:
+        if previous is not None:
+            i, first = previous
+            if first.shape == image.shape and cv2.norm(first, image, cv2.NORM_INF) <= 12:
+                end = index
+                continue
+            yield i, first, image, end-i
+        previous = index, image
+        end = index
+    if previous is not None:
+        i, first = previous
+        yield i, first, None, end-i
+
+
+def track_ball(path, sequence, table=None, detector=None, *, court=None, players=None, config=None, info=None):
+    """使用调用方提供的检测器。省略检测器时沿用旧的 CPU 默认行为。"""
+    detector = MotionDetector() if detector is None else detector
+    config = config or ComputeConfig()
+    players = {1: sequence} if players is None else players
+    diagnostics = BallDiagnostics()
+    batch_detect = getattr(detector, "detect_batch", None)
+    roi_detect = getattr(detector, "detect_roi", None) if config.ball_roi_zoom else None
+    cpu_motion = isinstance(detector, MotionDetector)
+    supplement = getattr(detector, "device", "cpu") == "gpu"
+    motion = detector._motion if cpu_motion else _MotionHistory()
+    search = None
+    with closing(read_video(path)) as source:
+        # 自定义逐帧检测器沿用逐帧输入契约。内置运动分支依赖不同的画面。
+        frames = (_distinct_frames(source) if cpu_motion or supplement else
+                  ((i, image, None, 0) for i, _, image in source))
+        while batch := list(islice(frames, config.batch_size if batch_detect else 1)):
+            images = [image for _, image, _, _ in batch]
+            if cpu_motion:
+                detections = [detector.detect(images[0], batch[0][2])]
+            else:
+                detections = batch_detect(images) if batch_detect else [detector.detect(images[0])]
+            for (index, image, following, repeats), candidates in zip(batch, detections, strict=True):
+                h, w = image.shape[:2]
+                if search is None:
+                    calibration = _court_calibration(table, court, w, h, image)
+                    net_line = _net_line(court, calibration)
+                    regions = _PlayerRegions(players, court, (w, h), net_line, sequence.fps)
+                    filters = _CandidateFilter(_envelope(court, w, h, len(players)), regions, diagnostics)
+                    search = _FlightSearch(w, h, sequence.fps, calibration, net_line)
+                if cpu_motion:
+                    diagnostics.static_rejected += detector._static_rejected
+                else:
+                    motion.update(image, following if supplement else None)
+                diagnostics.total_frames += 1+repeats
+                filters.frame(index, image, motion)
+                filters.add(candidates)
+                if supplement:
+                    filters.add(_bright_streaks(image, motion.brighter), rank=1, moving=True)
+                if roi_detect is not None:
+                    center = next(search.predictions(index, w, h), None)
+                    radius = max(12., min(h, w)*.085)
+                    if center is not None:
+                        def near(xy):
+                            return math.dist(center, xy) <= radius
+                        if not any(near(xy) for xy, *_ in filters.accepted):
+                            filters.add(roi_detect(image, center), near=near, roi=True)
+                search.update(index, filters.finish())
+    if search is None:
+        track = BallTrack(diagnostics=diagnostics)
+    else:
+        points, diagnostics.roi_recovered = search.finish(w, h)
+        diagnostics.detected_frames = sum(not p.predicted for p in points)
+        track = analyze_track(points, sequence.fps, h, calibration, net_line=net_line,
+                              event_gap=_MAX_MISSING+1)
+        track.diagnostics = diagnostics
+    if info is not None:
+        info["ball_diagnostics"] = {**asdict(diagnostics), "detection_rate": diagnostics.detection_rate}
+        info["fp16_active"] = bool(info.get("fp16_active") or getattr(detector, "fp16_active", False))
+    return track
 
 
 def _confirmed_track(points, fps, h, calibration):
@@ -407,29 +1079,33 @@ def _confirmed_track(points, fps, h, calibration):
     return analyze_track(points, fps, h, calibration)
 
 
-def analyze_track(points, fps, height, calibration):
+def analyze_track(points, fps, height, calibration, *, net_line=None, event_gap=1):
     track = BallTrack(points=points, calibration=calibration)
     net, top = calibration["net_x"], calibration["net_top_y"]
     scale = 2.74 / calibration["length_px"]
     speeds = []
-    for a, b in zip(points, points[1:]):
-        if b.frame_index != a.frame_index + 1 or a.predicted or b.predicted:
+    measured = [p for p in points if not p.predicted]
+    for a, b in zip(measured, measured[1:]):
+        dt = b.frame_index-a.frame_index
+        if not 1 <= dt <= event_gap:
             continue
-        b.speed_px_s = math.hypot(b.x-a.x, b.y-a.y) * fps
+        b.speed_px_s = math.hypot(b.x-a.x, b.y-a.y) * fps / dt
         speeds.append(b.speed_px_s)
-        if min(a.x, b.x) <= net < max(a.x, b.x):
-            t = (net - a.x) / (b.x - a.x)
+        s, u = (net_line(a.x, a.y), net_line(b.x, b.y)) if net_line else (a.x-net, b.x-net)
+        if min(s, u) <= 0 < max(s, u):
+            t = -s/(u-s)
             clearance = top - (a.y + (b.y-a.y)*t)
-            track.crossings.append(dict(frame=a.frame_index + int(t >= .5),
+            track.crossings.append(dict(frame=a.frame_index + int(t*dt+.5),
                                         height_normalized=clearance/height, height_cm=clearance*scale*100))
     if speeds:
         track.speed_px_s = float(np.mean(speeds))
         track.speed_m_s = track.speed_px_s * scale
-    for a, b, c in zip(points, points[1:], points[2:]):
-        if any(p.predicted for p in (a, b, c)) or c.frame_index - a.frame_index != 2:
+    for a, b, c in zip(measured, measured[1:], measured[2:]):
+        left, right = b.frame_index-a.frame_index, c.frame_index-b.frame_index
+        if not (1 <= left <= event_gap and 1 <= right <= event_gap):
             continue
-        dx, dy = b.x-a.x, b.y-a.y
-        u, v = c.x-b.x, c.y-b.y
+        dx, dy = (b.x-a.x)/left, (b.y-a.y)/left
+        u, v = (c.x-b.x)/right, (c.y-b.y)/right
         if min(math.hypot(dx, dy), math.hypot(u, v)) < 1:
             continue
         if dy > 1 and v < -1 and abs(b.y-calibration["table_y"]) < height*.055 and dx*u >= 0:
@@ -473,7 +1149,9 @@ def estimate_spin(track, fps, swings=()):
     by_frame = {p.frame_index: p for p in track.points}
     changes = []
     for i in track.bounces:
-        a, b, c = [by_frame[j] for j in (i-1, i, i+1)]
+        a, b, c = [by_frame.get(j) for j in (i-1, i, i+1)]
+        if any(p is None or p.predicted for p in (a, b, c)):
+            continue
         before, after = (abs(b.x-a.x), abs(b.y-a.y)), (abs(c.x-b.x), abs(c.y-b.y))
         ratio = math.hypot(*after) / max(1, math.hypot(*before))
         angle = math.degrees(math.atan2(*after[::-1]) - math.atan2(*before[::-1]))

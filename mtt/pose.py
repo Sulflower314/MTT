@@ -4,16 +4,17 @@ from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from itertools import islice
-from time import perf_counter
+from math import ceil, floor, isfinite
 from pathlib import Path
+from time import perf_counter
 from typing import Protocol
 
 import cv2
 import numpy as np
 
 from .ball import BallTracker, create_detector
+from .models import ComputeConfig, CourtGeometry, Landmark, PoseFrame, PoseSequence
 from .runtime import load_yolo, predict_yolo, run_pipeline
-from .models import ComputeConfig, Landmark, PoseFrame, PoseSequence
 from .video import read_video, video_fps
 
 DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/pose_landmarker_full.task"
@@ -31,7 +32,8 @@ class BatchPoseBackend(PoseBackend, Protocol):
 
 class MediaPipePoseBackend:
     def __init__(self, model_path=DEFAULT_MODEL, min_pose_detection_confidence=0.5,
-                 min_pose_presence_confidence=0.5, min_tracking_confidence=0.5, num_poses=1):
+                 min_pose_presence_confidence=0.5, min_tracking_confidence=0.5, num_poses=1,
+                 *, image_mode=False):
         from mediapipe.tasks.python import BaseOptions, vision
 
         path = Path(model_path)
@@ -39,7 +41,7 @@ class MediaPipePoseBackend:
             raise RuntimeError(f"找不到本地姿态模型：{path}")
         options = vision.PoseLandmarkerOptions(
             base_options=BaseOptions(model_asset_buffer=path.read_bytes()),
-            running_mode=vision.RunningMode.VIDEO,
+            running_mode=vision.RunningMode.IMAGE if image_mode else vision.RunningMode.VIDEO,
             num_poses=num_poses,
             min_pose_detection_confidence=min_pose_detection_confidence,
             min_pose_presence_confidence=min_pose_presence_confidence,
@@ -48,6 +50,7 @@ class MediaPipePoseBackend:
         self.detector = vision.PoseLandmarker.create_from_options(options)
         self.index = -1
         self.multi = num_poses > 1
+        self.image_mode = image_mode
 
     def estimate(self, frame_bgr, timestamp_ms):
         import mediapipe as mp
@@ -55,7 +58,8 @@ class MediaPipePoseBackend:
         self.index += 1
         image = mp.Image(image_format=mp.ImageFormat.SRGB,
                          data=cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
-        result = self.detector.detect_for_video(image, timestamp_ms)
+        result = (self.detector.detect(image) if self.image_mode
+                  else self.detector.detect_for_video(image, timestamp_ms))
         if not result.pose_landmarks:
             return None
         h, w = frame_bgr.shape[:2]
@@ -83,16 +87,42 @@ register_pose_backend("mediapipe", MediaPipePoseBackend)
 
 
 DEFAULT_GPU_MODEL = DEFAULT_MODEL.with_name("yolo11m-pose.pt")
+PREFERRED_GPU_MODEL = DEFAULT_MODEL.with_name("yolo11l-pose.pt")
+
+
+def _load_pose_weights(weights):
+    if weights is not None:
+        path = Path(weights)
+        if path.suffix.lower() != ".pt" or not path.is_file():
+            raise RuntimeError(f"请通过 gpu_weights 指定本地 YOLO Pose .pt 权重：{path}")
+        return load_yolo(path, "pose")
+
+    errors = []
+    last_error = None
+    for path in (PREFERRED_GPU_MODEL, DEFAULT_GPU_MODEL):
+        if not path.is_file():
+            continue
+        try:
+            return load_yolo(path, "pose")
+        except Exception as exc:
+            errors.append(f"{path.name}: {exc}")
+            last_error = exc
+    if errors:
+        raise RuntimeError("本地 YOLO Pose 权重加载失败：" + "；".join(errors)) from last_error
+    raise RuntimeError(f"请通过 gpu_weights 指定本地 YOLO Pose .pt 权重："
+                       f"{PREFERRED_GPU_MODEL} 或 {DEFAULT_GPU_MODEL}")
 
 
 class YoloPoseGPU:
-    def __init__(self, weights=None, num_poses=4, use_fp16=True):
-        weights = weights or DEFAULT_GPU_MODEL
-        if not Path(weights).is_file() or Path(weights).suffix.lower() != ".pt":
-            raise RuntimeError(f"请通过 gpu_weights 指定本地 YOLO Pose .pt 权重：{weights}")
-        self.model = load_yolo(Path(weights), "pose")
+    def __init__(self, weights=None, num_poses=4, use_fp16=True, *, imgsz=None, conf=None):
+        self.model = _load_pose_weights(weights)
         self.fp16_active = use_fp16
         self.limit = num_poses
+        self.predict_options = {}
+        if imgsz is not None:
+            self.predict_options["imgsz"] = imgsz
+        if conf is not None:
+            self.predict_options["conf"] = conf
         self.index = 0
 
     def estimate(self, frame_bgr, timestamp_ms):
@@ -103,7 +133,8 @@ class YoloPoseGPU:
             raise ValueError("时间戳与帧数不一致")
         if not frames_bgr:
             return []
-        results = predict_yolo(self.model, frames_bgr, self.fp16_active, max_det=self.limit)
+        results = predict_yolo(self.model, frames_bgr, self.fp16_active,
+                               max_det=self.limit, **self.predict_options)
         if hasattr(self.model, "predictor"):
             self.fp16_active = bool(self.model.predictor.model.fp16)
         frames = [self._poses(self.index+i, image, ms, result)
@@ -188,11 +219,12 @@ def _detect(detector, images):
         return result
 
 
-def _stream(path, estimator, detector, config, info, table, enable_reid, face_hook):
+def _stream(path, estimator, detector, config, info, table, enable_reid, face_hook, court):
     from .tracker import PlayerTracker, stable_sequences
 
     fps = video_fps(path)
-    tracker = PlayerTracker(fps, enable_reid, face_hook)
+    tracker = (PlayerTracker(fps, enable_reid, face_hook, court=court) if court is not None
+               else PlayerTracker(fps, enable_reid, face_hook))
     ball = BallTracker(fps, table) if detector is not None else None
     history = []
     last_ms = -1
@@ -242,7 +274,12 @@ def _stream(path, estimator, detector, config, info, table, enable_reid, face_ho
     run_pipeline(_batches(path, size), infer, consume, config.use_pipeline)
     info.update(pose_seconds=elapsed, pose_fps=len(history)/elapsed if elapsed else 0,
                 pipeline_active=config.use_pipeline)
-    sequences = stable_sequences(history, fps, width, height)
+    if court is not None:
+        sequences = stable_sequences(history, fps, width, height, court=court,
+                                     max_players=config.max_players, preview_ids=config.preview_ids,
+                                     info=info)
+    else:
+        sequences = stable_sequences(history, fps, width, height)
     if not sequences:
         empty = [PoseFrame(i, i/fps, [], width, height) for i in range(len(history))]
         sequences = {0: PoseSequence(empty, fps, width, height)}
@@ -263,11 +300,14 @@ def _estimator(name, gpu, config, info, options):
             if not (status["cuda"] and status["ultralytics"]):
                 raise RuntimeError("请安装 CUDA 版 torch 和 ultralytics，检查 CUDA 驱动并提供本地姿态权重")
             opts["use_fp16"] = config.use_fp16
+            opts.setdefault("imgsz", config.pose_imgsz)
+            opts.setdefault("conf", config.pose_conf)
     return _BACKENDS[name](**opts)
 
 
 def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_hook=None,
-                       track_ball=False, table=None, ball_detector_factory=None, **options):
+                       track_ball=False, table=None, ball_detector_factory=None,
+                       court: CourtGeometry | None = None, **options):
     start = perf_counter()
     gpu = config.mode in ("gpu", "hybrid") and config.pose_device != "cpu"
     if gpu or (track_ball and config.mode in ("gpu", "hybrid") and config.ball_device != "cpu"
@@ -293,7 +333,7 @@ def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_h
                 with _backend_errors(_PoseFailure):
                     estimator = _estimator(name, gpu, config, info, options)
                     stack.callback(estimator.close)
-                result = _stream(path, estimator, detector, config, info, table, enable_reid, face_hook)
+                result = _stream(path, estimator, detector, config, info, table, enable_reid, face_hook, court)
                 active = gpu or info["ball_device"] == "gpu"
                 info.update(gpu_name=info.get("gpu_status", {}).get("gpu_name") if active else None,
                             fp16_active=bool((gpu and getattr(estimator, "fp16_active", False)) or
@@ -330,3 +370,73 @@ def extract_players(video_path, backend="mediapipe", *, enable_reid=False, face_
 
 def extract_pose_sequence(video_path, backend="mediapipe", **options) -> PoseSequence:
     return next(iter(extract_players(video_path, backend, **options).values()))
+
+
+def _padded_crop(pose, width, height):
+    points = [(p.x, p.y) for p in pose.landmarks
+              if p.visibility >= .5 and 0 <= p.x <= 1 and 0 <= p.y <= 1]
+    if len(points) < 2:
+        return None
+    xs, ys = zip(*points)
+    x1, x2 = min(xs) * width, max(xs) * width
+    y1, y2 = min(ys) * height, max(ys) * height
+    if x1 == x2 or y1 == y2:
+        return None
+    pad_x = max(4, .25 * (x2 - x1))
+    pad_y = max(4, .25 * (y2 - y1))
+    return (max(0, floor(x1 - pad_x)), max(0, floor(y1 - pad_y)),
+            min(width, ceil(x2 + pad_x)), min(height, ceil(y2 + pad_y)))
+
+
+def _mapped_pose(original, refined, crop, width, height):
+    if refined is None or len(refined.landmarks) != 33:
+        return original
+    x, y, right, bottom = crop
+    w, h = right - x, bottom - y
+    # 裁切区域可能包含两人，检查肩髋是否仍与锁定球员对齐。
+    distances = []
+    for side in ("left", "right"):
+        for joint in ("shoulder", "hip"):
+            name = f"{side}_{joint}"
+            a, b = original.point(name), refined.point(name)
+            if a and b:
+                distances.append(np.hypot(b.x - (a.x * width - x) / w,
+                                          b.y - (a.y * height - y) / h))
+    if len(distances) < 2 or np.median(distances) > .22:
+        return original
+
+    points = []
+    for i, point in enumerate(refined.landmarks):
+        original_point = original.landmarks[i] if i < len(original.landmarks) else None
+        if point.visibility >= .5 and isfinite(point.x) and isfinite(point.y):
+            z = point.z * w / width if isfinite(point.z) else 0.0
+            points.append(Landmark((x + point.x * w) / width, (y + point.y * h) / height,
+                                   z, point.visibility))
+        else:
+            points.append(original_point or Landmark(0, 0, visibility=0))
+    return replace(original, landmarks=points)
+
+
+def refine_sequences(video_path, sequences: dict[int, PoseSequence]) -> dict[int, PoseSequence]:
+    """在锁定球员的带边距裁切上逐帧运行 MediaPipe，并映射回原图。"""
+    frames = {key: list(sequence.frames) for key, sequence in sequences.items()}
+    if not any(frame.landmarks for poses in frames.values() for frame in poses):
+        return dict(sequences)
+    with ExitStack() as stack:
+        source = stack.enter_context(closing(read_video(video_path)))
+        estimator = None
+        for index, seconds, image in source:
+            height, width = image.shape[:2]
+            for poses in frames.values():
+                if index >= len(poses):
+                    continue
+                original = poses[index]
+                crop = _padded_crop(original, width, height)
+                if crop is None:
+                    continue
+                if estimator is None:
+                    estimator = stack.enter_context(closing(MediaPipePoseBackend(image_mode=True)))
+                x, y, right, bottom = crop
+                refined = estimator.estimate(image[y:bottom, x:right], round(seconds * 1000))
+                poses[index] = _mapped_pose(original, refined, crop, width, height)
+    return {key: replace(sequence, frames=frames[key]) for key, sequence in sequences.items()}

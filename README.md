@@ -1,19 +1,26 @@
-# MTT V2.1 乒乓球动作分析
+# MTT V3 乒乓球动作分析
 
-MTT 从训练 MP4 中跟踪球员，按持拍手分拍，结合球路校核击球时刻，输出逐拍指标、DTW 动作对比和中文建议。默认使用本地 CPU、已有姿态模型和无需权重的球检测器。建议固定侧面机位，让球台两端、网顶、全身和持拍手都清晰入镜。训练视频与参考视频尽量采用相同取景。
+MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛选球员，再用台网和人体动作约束球路。程序按持拍手分拍，结合球路校核击球时刻，输出逐拍指标、DTW 动作对比和中文建议。默认使用本地 CPU、已有姿态模型和无需权重的球检测器。建议固定侧面机位，让球台两端、网顶、全身和持拍手都清晰入镜。训练视频与参考视频尽量采用相同取景。
 
 ## 先看双人演示
 
 在项目根目录用 PowerShell 运行，现有环境为 Windows、Python 3.13、`.venv` 和 `requirements.lock.txt` 中的依赖。
 
 ```powershell
-.venv\Scripts\python -m mtt demo --out out_demo_v21
+.venv\Scripts\python -m mtt demo --out out_demo_v3
 .venv\Scripts\python -m streamlit run app.py
 ```
 
-打开 `out_demo_v21/report.html` 查看结果。演示生成 30 FPS、90 帧的双人对练 MP4，使用已知合成姿态，逐帧打乱输入次序后关联身份。球心由解码后的视频检测。1 号球员有正手、反手、正手三拍，2 号球员有反手、正手两拍。预期过网 6 次、弹台 6 次，触拍帧为 15、30、45、60、75。简笔人用于验证流程，真人检测准确率需用实拍视频另行评估。
+打开 `out_demo_v3/report.html` 查看结果。演示生成 30 FPS、90 帧的双人对练 MP4，使用已知合成姿态，逐帧打乱输入次序后关联身份。球心由解码后的视频检测。1 号球员有正手、反手、正手三拍，2 号球员有反手、正手两拍。预期过网 6 次、弹台 6 次，触拍帧为 15、30、45、60、75。简笔人用于验证流程，真人检测准确率需用实拍视频另行评估。
 
 网页默认只监听本机，地址通常为 `http://127.0.0.1:8501`。在侧栏选择计算模式、目标球员、球追踪、外观防串号和对比方式。分析后用“查看球员”和“逐拍复盘”切换结果，展开“球轨迹与过网高度”查看观测。演示始终离线，沿用选人和追踪开关。网页把原片、预览和结果保存到 `out/streamlit/<随机目录>/`。浏览器无法播放 WebM 时可下载 MP4。按 Ctrl+C 停止服务。
+
+## 预览并锁定对打球员
+
+1. 上传固定机位视频。在侧栏点“预览首帧台网与球员”，确认台面多边形和网线。灰色台面框表示置信度低。片头无人时可自动分析或先截掉片头。
+2. 如果选到了邻台，在“球台与球网校正”中填写台面的左、上、右、下四个原图像素坐标，例如 `120,287,520,306`。也可单独校正网柱横坐标、网顶和台面高度，再次预览。
+3. 留空时按出场率、身体尺度、腕部活动和站位自动筛选，默认至多两人。预览中选中编号后会覆盖侧栏目标球员。参考片单独选人和定位台面，不复用训练片首帧编号和 ROI。
+4. “识别精度”提供 One Euro 防抖、裁切精修 33 点、人数上限、预测区域放大、推理尺寸和置信度。精修会额外解码并运行 MediaPipe。结果页展开“球检测诊断”查看各类剔除数。
 
 ## 分析本地训练视频
 
@@ -25,32 +32,41 @@ MTT 从训练 MP4 中跟踪球员，按持拍手分拍，结合球路校核击�
 .venv\Scripts\python -m mtt analyze "训练.mp4" --track-ball --net-x 640 --net-top-y 390 --table-y 440 --table-length-px 900 --out out/measured
 ```
 
-- 每次使用单独的输出目录，同名结果会被覆盖。球员按最初稳定位置从左到右编号。默认 `--players all`，也可用正整数或逗号列表。只对选中球员分拍、计算指标和生成建议。未找到指定编号时提示可用编号。
-- `--reid` 开启躯干衣着直方图，仅在遮挡重入或匹配有歧义时辅助判断。默认 `--no-reid`。长时间出画、同色衣着、完全遮挡、远处观众和机位移动仍可能引起漏检或换号。
+- `--preview-ids 1,3` 按首帧编号选轨，`--max-players 2` 设置自动筛选上限。每次使用单独的输出目录，同名结果会被覆盖。球员按最初稳定位置从左到右编号。默认 `--players all`，也可用正整数或逗号列表。只对选中球员分拍、计算指标和生成建议。未找到指定编号时提示可用编号。
+- V3 默认使用上衣与下装双区颜色锁定。锁定后在 1.8 秒内尝试按颜色与位置重接。`--reid` 保留旧外观辅助接口。长时间出画、同色衣着、完全遮挡、远处观众和机位移动仍可能引起漏检或换号。
 - 默认 `--template auto` 按类别匹配正反手模板。也可指定 `forehand`、`backhand`。使用 `--ref` 时优先取参考视频同编号球员，否则取首位球员，逐拍匹配首个同类动作。两种对比方式互斥。无匹配时保留指标。
-- 默认 `--track-ball`。侧视标定参数使用原视频像素，原点为左上角，x 向右、y 向下。依次指定网柱横坐标、网顶纵坐标、台面纵坐标及球台全长像素数。未提供的值优先依据首帧横边估计，失败时按画面比例估计，网顶按标准网高比例推算。手动标定优先。用参考视频时请确保标定也适用。
+- 默认 `--track-ball`。侧视标定参数使用原视频像素，原点为左上角，x 向右、y 向下。依次指定网柱横坐标、网顶纵坐标、台面纵坐标及球台全长像素数。未提供的值用多帧中值背景、台面轮廓与白线估计，失败时使用低置信度默认布局。手动标定优先。用参考视频时请确保标定也适用。
 
 ## RTX 5070 Ti Laptop GPU 高吞吐分析
 
 本机使用 CUDA 版 PyTorch、torchvision 和 Ultralytics。先运行上面的演示生成输入，再在项目根目录执行以下命令。换成实拍素材时只需替换输入路径。混合模式加 `--no-api-coach` 可以全程离线运行。
 
 ```powershell
-.venv\Scripts\python -m mtt analyze out_demo_v21\demo.mp4 --compute-mode hybrid --batch-size 16 --fp16 --pipeline --no-api-coach --out out/gpu16
-.venv\Scripts\python -m mtt analyze out_demo_v21\demo.mp4 --compute-mode gpu --batch-size 1 --fp16 --no-pipeline --out out/serial
-.venv\Scripts\python -m mtt analyze out_demo_v21\demo.mp4 --compute-mode cpu --out out/cpu
+.venv\Scripts\python -m mtt analyze out_demo_v3\demo.mp4 --compute-mode hybrid --batch-size 16 --fp16 --pipeline --no-api-coach --out out/gpu16
+.venv\Scripts\python -m mtt analyze out_demo_v3\demo.mp4 --compute-mode gpu --batch-size 1 --fp16 --no-pipeline --out out/serial
+.venv\Scripts\python -m mtt analyze out_demo_v3\demo.mp4 --compute-mode cpu --out out/cpu
 ```
 
-- GPU 和混合模式自动查找项目内的 `models/yolo11m-pose.pt`。可用 `--gpu-weights` 覆盖。核对报告中的显卡、实际后端和回退原因。要严格验证 GPU 姿态推理可选 `gpu`。
+- GPU 和混合模式优先使用 `models/yolo11l-pose.pt`，缺失或无法加载时尝试 `models/yolo11m-pose.pt`。可用 `--gpu-weights` 覆盖。核对报告中的显卡、实际后端和回退原因。要严格验证 GPU 姿态推理可选 `gpu`。
 - `--batch-size` 范围 1 到 64，默认 16。先用同一段较长的训练视频比较 8、16、32 的处理 FPS。4K 原始帧占用较多内存，两套 GPU 模型也会增加显存消耗。出现显存不足或吞吐下降时减小批次。短片可能由加载和首次推理耗时主导。
 - 默认开启 `--fp16` 和 `--pipeline`。CPU 自动关闭半精度。可用 `--no-fp16` 对照精度，用 `--no-pipeline` 关闭并行。侧栏“高级性能”提供相同设置。演示按钮直接使用已知姿态，测试显卡请上传视频后点“开始分析”。
 - “姿态推理 FPS”包括预处理、预测和关键点转换。“处理 FPS”按训练帧数除以分析开始至标注 MP4 完成的时间计算，包含模型加载、参考片和可选点评，截止到写入图表及文本报告之前。GPU 利用率也受解码、运动检测、编码和功耗限制影响。
 
-### 选择球检测器
-
-默认 `--ball-backend auto`。GPU 或混合模式提供 `--ball-weights` 时自动识别 YOLO 检测权重或 TrackNet。未提供或自动选择失败时使用 `motion_cpu` 并记录原因。显式指定 GPU 球后端时，`gpu` 模式遇错退出，`hybrid` 回退到帧差检测。以下命令需要另备可信的本地球检测权重。
+### 精度与标定
 
 ```powershell
-.venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode gpu --ball-backend yolo_ball_gpu --ball-weights models/ball.pt --out out/ball
+.venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode gpu --pose-imgsz 960 --pose-conf 0.35 --ball-imgsz 1280 --ball-conf 0.15 --refine-pose --out out/precise
+.venv\Scripts\python -m mtt analyze "训练.mp4" --court-roi 120 287 520 306 --preview-ids 1,2 --max-players 2 --out out/manual
+```
+
+默认开启 `--smooth-landmarks` 和 `--ball-roi-zoom`，可用 `--no-smooth-landmarks`、`--no-ball-roi-zoom` 分别关闭。默认关闭 `--refine-pose`。`--ball-device cpu` 可搭配 GPU 姿态和自动球后端。
+
+### 选择球检测器
+
+默认 `--ball-backend auto`。GPU 或混合模式提供 `--ball-weights` 时自动识别 YOLO 检测权重或 TrackNet。未指定权重时自动查找 `models/tt_ball_yolo.pt`。缺少本地权重或自动选择失败时使用 `motion_cpu` 并记录原因。显式指定 GPU 球后端时，`gpu` 模式遇错退出，`hybrid` 回退到帧差检测。显式指定 GPU 球后端时需同时提供本地权重。
+
+```powershell
+.venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode gpu --ball-backend yolo_ball_gpu --ball-weights models/tt_ball_yolo.pt --out out/ball
 .venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode hybrid --no-api-coach --ball-backend tracknet_gpu --ball-weights models/tracknet.onnx --out out/net
 ```
 
@@ -73,9 +89,9 @@ YOLO 优先使用单类乒乓球检测模型，通用 COCO 的 sports ball 对�
 
 | 文件 | 内容 |
 | --- | --- |
-| `annotated.mp4` | 无声标注视频，显示带编号的框和骨架、拍次、阶段、肘角、球拖尾、过网 NET、弹台 BOUNCE、触拍 HIT、估算均速与旋转趋势 |
+| `annotated.mp4` | 无声标注视频，显示球台与网线、球员编号和骨架、衣着模板锁定标志 LOCK、拍次、阶段、肘角、球拖尾、过网 NET、弹台 BOUNCE、触拍 HIT、估算均速与旋转趋势 |
 | `report.html`、`report.md` | 设备、球路摘要、分球员图表、逐拍指标、误差和建议。请保留同目录图片与视频 |
-| `report.json` | `players` 包含分球员结果，`ball` 包含逐帧球心、预测标志、标定、事件、均速和旋转依据 |
+| `report.json` | `court` 保存台网与站位区，`ball.diagnostics` 保存球检测统计，`players` 包含分球员结果，`ball` 包含逐帧球心、预测标志、标定、事件、均速和旋转依据 |
 | `metrics.csv`、`metrics.png` | 首位选中球员的 UTF-8 BOM 逐拍表和图表，CSV 中球速和旋转为全片摘要 |
 | `player_2_metrics.csv`、`player_2_metrics.png` 等 | 其余选中球员各自的指标和图表，文件名按实际编号生成 |
 
@@ -92,7 +108,7 @@ YOLO 优先使用单类乒乓球检测模型，通用 COCO 的 sports ball 对�
 
 水平、垂直量分别按画面宽、高归一化。角度按二维像素比例计算，遮挡缺测显示为 —。模板曲线为练习示例，未用教练样本标定。DTW 只比较共同有效的特征，髋部坐标减去起始位置，归一化误差越小表示越接近参考。不同机位和缺测条件下不宜直接排名。
 
-默认球路使用帧差和白色、橙色小圆斑追踪。过网高度按球心相对网顶计算，正值表示高于网顶。按球台长 2.74 m 换算平面速度和高度。旋转依据飞行加速度、弹台前后速度与角度、触拍附近腕部方向估算，输出上旋、下旋、侧旋、无明显旋转或未知。结果仅反映全片二维趋势，无法测得转速。透视、运动模糊、白色背景和遮挡均会影响精度，建议逐帧复看。
+球检出率为主轨实测帧数除以总帧数，含 ROI 找回和运动补检，不含灰色标出的插值点。各类剔除数按候选计数。高检出率也可能包含误检，建议对照标注视频复查。CPU 使用三帧差分和白色、橙色小圆斑。过网高度按球心相对网顶计算，正值表示高于网顶。按球台长 2.74 m 换算平面速度和高度。旋转依据飞行加速度、弹台前后速度与角度、触拍附近腕部方向估算，输出上旋、下旋、侧旋、无明显旋转或未知。结果仅反映全片二维趋势，无法测得转速。透视、运动模糊、白色背景和遮挡均会影响精度，建议逐帧复看。
 
 ## 测试与扩展
 

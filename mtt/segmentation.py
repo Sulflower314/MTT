@@ -1,4 +1,4 @@
-"""按持拍手速度峰值分拍，用相对肩线的横向挥动方向分类。"""
+"""按持拍手的速度和位移分拍，并结合身体朝向分类。"""
 
 from dataclasses import dataclass
 from typing import Protocol
@@ -22,6 +22,7 @@ class SegmentationConfig:
     backswing: float = 0.40
     follow_through: float = 0.35
     classifier: StrokeClassifier | None = None
+    min_displacement: float = 0.035
 
 
 def _track(sequence, side):
@@ -53,26 +54,76 @@ def active_side(sequence):
     return max(("right", "left"), key=activity)
 
 
-def classify_stroke(sequence: PoseSequence, stroke: Stroke) -> str:
-    side = stroke.active_side or active_side(sequence)
-    opposite = "left" if side == "right" else "right"
-    positions = []
-    for frame in sequence.frames[stroke.start_frame:stroke.end_frame + 1]:
-        wrist = frame.point(f"{side}_wrist")
-        near, far = frame.point(f"{side}_shoulder"), frame.point(f"{opposite}_shoulder")
-        if not (wrist and near and far) or abs(near.x - far.x) < .025:
-            continue
-        # 朝持拍侧为正，镜像、左手持拍时也沿用同一规则。
-        positions.append((wrist.x - (near.x + far.x) / 2) / (near.x - far.x))
-    if len(positions) < 3:
-        return "other"
-    k = max(1, len(positions) // 4)
-    start, end = np.median(positions[:k]), np.median(positions[-k:])
+def _endpoints(values):
+    k = max(1, len(values) // 4)
+    return np.median(values[:k], axis=0), np.median(values[-k:], axis=0)
+
+
+def _classify_across_body(positions):
+    start, end = _endpoints(positions)
     if start > .12 and start - end > .25:
         return "forehand"
     if start < .25 and end - start > .25:
         return "backhand"
     return "other"
+
+
+def classify_stroke(sequence: PoseSequence, stroke: Stroke) -> str:
+    side = stroke.active_side or active_side(sequence)
+    opposite = "left" if side == "right" else "right"
+    lateral, depth, profile = [], [], []
+    for frame in sequence.frames[stroke.start_frame:stroke.end_frame + 1]:
+        wrist = frame.point(f"{side}_wrist")
+        near, far = frame.point(f"{side}_shoulder"), frame.point(f"{opposite}_shoulder")
+        if not (wrist and near):
+            continue
+        # 朝持拍侧为正，镜像、左手持拍时也沿用同一规则。
+        if far and abs(near.x - far.x) >= .025:
+            lateral.append((wrist.x - (near.x + far.x) / 2) / (near.x - far.x))
+        elif far and abs(near.z - far.z) >= .04 and all(np.isfinite((wrist.z, near.z, far.z))):
+            depth.append((wrist.z - (near.z + far.z) / 2) / (near.z - far.z))
+        else:
+            elbow = frame.point(f"{side}_elbow")
+            if elbow:
+                profile.append((wrist.x - near.x, wrist.x - elbow.x))
+
+    minimum = max(3, (stroke.end_frame - stroke.start_frame + 2) // 2)
+    for positions in (lateral, depth):
+        if len(positions) >= minimum:
+            return _classify_across_body(positions)
+    if len(profile) >= minimum:
+        # 纯侧面且无深度时，从挥动方向看手腕在引拍时位于肘前还是肘后。
+        start, end = _endpoints(profile)
+        travel = end[0] - start[0]
+        direction = np.sign(travel)
+        if abs(travel) >= .035 and (end[1] - start[1]) * direction >= .025:
+            if start[1] * direction <= -.02 and end[1] * direction >= .01:
+                return "forehand"
+            if start[1] * direction >= .01:
+                return "backhand"
+    return "other"
+
+
+def _stroke_candidates(speed, xy, fps, cfg):
+    peaks, _ = find_peaks(speed, height=cfg.min_speed, prominence=cfg.min_speed * .55)
+    valid = np.isfinite(xy).all(axis=1)
+    for p in map(int, peaks):
+        if not valid[p-1:p+2].all():
+            continue
+        lo = max(0, p - round(cfg.backswing * fps))
+        hi = min(len(speed) - 1, p + round(cfg.follow_through * fps))
+        a = b = p
+        threshold = speed[p] * .15
+        while a > lo and speed[a] > threshold and speed[a-1] <= speed[a] and valid[a-1]:
+            a -= 1
+        while b < hi and speed[b] > threshold and speed[b+1] <= speed[b] and valid[b+1]:
+            b += 1
+        if a == p or b == p or np.linalg.norm(xy[b] - xy[a]) < cfg.min_displacement:
+            continue
+        steps = np.linalg.norm(np.diff(xy[a:b+1], axis=0), axis=1)
+        # 单帧定位跳变可能同时越过速度和位移门限。
+        if steps.max() <= .85 * steps.sum():
+            yield a, p, b
 
 
 def segment_strokes(sequence: PoseSequence, config: SegmentationConfig | None = None) -> list[Stroke]:
@@ -81,35 +132,27 @@ def segment_strokes(sequence: PoseSequence, config: SegmentationConfig | None = 
     n = len(sequence.frames)
     if n < 3:
         return []
-    if fps <= 0 or cfg.side not in {"auto", "left", "right"}:
+    if not np.isfinite(fps) or fps <= 0 or cfg.side not in {"auto", "left", "right"}:
         raise ValueError("请检查帧率与持拍侧")
     side = active_side(sequence) if cfg.side == "auto" else cfg.side
     xy = _track(sequence, side)
     speed = _speed(xy, fps)
-    peaks, _ = find_peaks(speed, height=cfg.min_speed, distance=max(1, fps * cfg.min_interval),
-                          prominence=cfg.min_speed * .55)
-    valid = np.isfinite(xy[:, 0])
-    peaks = [int(i) for i in peaks if valid[i-1:i+2].all()]
+    candidates = sorted(_stroke_candidates(speed, xy, fps, cfg), key=lambda item: -speed[item[1]])
+    accepted = []
+    cooldown = max(1, fps * cfg.min_interval)
+    # 先淘汰位移不足的候选，再用冷却时间从相邻候选中保留更强峰。
+    for candidate in candidates:
+        if all(abs(candidate[1] - peak) >= cooldown for _, peak, _ in accepted):
+            accepted.append(candidate)
     strokes = []
-    for j, p in enumerate(peaks):
-        lo = (peaks[j-1] + p) // 2 + 1 if j else 0
-        hi = (p + peaks[j+1]) // 2 if j + 1 < len(peaks) else n - 1
-        lo = max(lo, p - round(cfg.backswing * fps))
-        hi = min(hi, p + round(cfg.follow_through * fps))
-        # 在峰两侧找到速度降到峰值 15% 的位置或最近的局部谷底。
-        a = b = p
-        threshold = speed[p] * .15
-        while a > lo and speed[a] > threshold and speed[a-1] <= speed[a] and valid[a-1]:
-            a -= 1
-        while b < hi and speed[b] > threshold and speed[b+1] <= speed[b] and valid[b+1]:
-            b += 1
-        if a >= p or b <= p:
-            continue
-        if np.linalg.norm(xy[b] - xy[a]) < .035:
+    classify = cfg.classifier.classify if cfg.classifier else classify_stroke
+    for a, p, b in sorted(accepted, key=lambda item: item[1]):
+        if strokes:
+            a = max(a, strokes[-1].end_frame + 1)
+        if a >= p:
             continue
         phases = {"backswing": (a, p-1), "impact": (p, p), "follow_through": (p+1, b)}
         stroke = Stroke(a, p, b, phases, active_side=side)
-        classify = cfg.classifier.classify if cfg.classifier else classify_stroke
         stroke.label = classify(sequence, stroke)
         strokes.append(stroke)
     return strokes

@@ -20,7 +20,19 @@ def main(argv=None):
     analyze.add_argument("video", type=Path)
     analyze.add_argument("--out", type=Path, default=Path("out"))
     analyze.add_argument("--compute-mode", choices=("cpu", "gpu", "api", "hybrid"), default="cpu")
-    analyze.add_argument("--gpu-weights", help="本地姿态权重，默认 models/yolo11m-pose.pt")
+    analyze.add_argument("--gpu-weights", help="本地姿态权重，默认优先 models/yolo11l-pose.pt")
+    analyze.add_argument("--pose-imgsz", type=int, default=ComputeConfig.pose_imgsz)
+    analyze.add_argument("--pose-conf", type=float, default=ComputeConfig.pose_conf)
+    analyze.add_argument("--ball-imgsz", type=int, default=ComputeConfig.ball_imgsz)
+    analyze.add_argument("--ball-conf", type=float, default=ComputeConfig.ball_conf)
+    analyze.add_argument("--ball-device", choices=("auto", "cpu", "gpu"), default="auto")
+    analyze.add_argument("--max-players", type=int, default=ComputeConfig.max_players)
+    analyze.add_argument("--preview-ids", help="按首帧候选编号锁人，用逗号分隔")
+    analyze.add_argument("--court-roi", type=float, nargs=4, metavar=("X1", "Y1", "X2", "Y2"),
+                         help="台面左上、右下像素坐标")
+    analyze.add_argument("--smooth-landmarks", action=argparse.BooleanOptionalAction, default=True)
+    analyze.add_argument("--refine-pose", action=argparse.BooleanOptionalAction, default=False)
+    analyze.add_argument("--ball-roi-zoom", action=argparse.BooleanOptionalAction, default=True)
     analyze.add_argument("--batch-size", type=int, default=16, help="批处理帧数，1 到 64")
     analyze.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True)
     analyze.add_argument("--pipeline", action=argparse.BooleanOptionalAction, default=True)
@@ -49,6 +61,12 @@ def main(argv=None):
             report = demo(args.out, **options)
         else:
             config = ComputeConfig(mode=args.compute_mode, pose_device=args.pose_device,
+                                   ball_device=args.ball_device, pose_imgsz=args.pose_imgsz,
+                                   pose_conf=args.pose_conf, ball_imgsz=args.ball_imgsz, ball_conf=args.ball_conf,
+                                   smooth_landmarks=args.smooth_landmarks, refine_pose=args.refine_pose,
+                                   max_players=args.max_players, ball_roi_zoom=args.ball_roi_zoom,
+                                   court_roi=tuple(args.court_roi) if args.court_roi else None,
+                                   preview_ids=tuple(map(int, args.preview_ids.split(","))) if args.preview_ids else (),
                                    batch_size=args.batch_size, use_fp16=args.fp16, use_pipeline=args.pipeline,
                                    ball_backend=args.ball_backend, ball_weights=args.ball_weights,
                                    gpu_weights=args.gpu_weights, enable_api_coach=args.api_coach,

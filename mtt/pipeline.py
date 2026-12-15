@@ -1,6 +1,8 @@
 """训练视频、参考视频与离线演示共用的分析流程。"""
 
 import math
+from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from statistics import mean
 from time import perf_counter
@@ -8,13 +10,16 @@ from time import perf_counter
 from .comparison import dtw_compare, generate_suggestions, load_builtin_template
 from .metrics import compute_stroke_metrics
 from .models import AnalysisReport, ComparisonResult, Landmark, PoseFrame, PoseSequence
-from .ball import TableConfig, estimate_spin, track_ball as detect_ball
+from . import pose
+from .ball import TableConfig, create_detector, estimate_spin, track_ball as detect_ball
+from .court import detect_court
 from .coach_api import coach_player
 from .models import ComputeConfig, PlayerReport
-from .pose import scheduled_analysis
+from .pose import refine_sequences, scheduled_analysis
+from .smoothing import smooth_sequence
 from .tracker import PlayerTracker, parse_players, stable_sequences
 from .reporting import build_analysis_report, export_report
-from .segmentation import refine_impacts, segment_strokes
+from .segmentation import SegmentationConfig, refine_impacts, segment_strokes
 from .video import make_synthetic_video, read_video, write_annotated_video
 
 
@@ -55,8 +60,20 @@ def _summary(comparisons):
     )
 
 
+def _pose_scale(sequence):
+    """以肩髋高度估计成像尺度，远台小幅挡球仍应通过位移门限。"""
+    from statistics import median
+    sizes = [abs(shoulder.y - hip.y) for frame in sequence.frames for side in ("left", "right")
+             if (shoulder := frame.point(side + "_shoulder")) and (hip := frame.point(side + "_hip"))]
+    return min(1., max(.33, median(sizes) / .24)) if sizes else 1.
+
+
 def _measure(sequences, ball):
-    strokes = {key: segment_strokes(seq) for key, seq in sequences.items()}
+    strokes = {}
+    for key, seq in sequences.items():
+        scale = _pose_scale(seq)
+        cfg = SegmentationConfig(min_speed=.35*scale, min_displacement=.035*scale)
+        strokes[key] = segment_strokes(seq, cfg)
     if ball:
         swings = refine_impacts(sequences, strokes, ball)
         ball.spin, ball.spin_reason = estimate_spin(ball, next(iter(sequences.values())).fps, swings)
@@ -84,7 +101,7 @@ def _player_report(number, sequence, strokes, metrics, references, template):
 
 
 def _finish(path, out_dir, sequences, info, config, target_players, ball, started,
-            reference=None, ref_ball=None):
+            court, reference=None, ref_ball=None):
     requested = parse_players(target_players)
     if requested and set(requested) - sequences.keys():
         raise ValueError(f"未检测到指定球员，可用编号为 {sorted(k for k in sequences if k)}")
@@ -102,6 +119,7 @@ def _finish(path, out_dir, sequences, info, config, target_players, ball, starte
             ref_id = key if key in reference else next(iter(reference))
             refs = ref_metrics[ref_id]
         player = _player_report(key, seq, strokes[key], metrics[key], refs, info["template"])
+        player.metadata["clothing_locked"] = key in info.get("locked_players", ())
         if reference and refs:
             frames = reference[ref_id].frames
             player.metadata["reference_player"] = ref_id
@@ -115,15 +133,72 @@ def _finish(path, out_dir, sequences, info, config, target_players, ball, starte
     report.comparisons = main.comparisons
     report.players = players if main.player_id else []
     report.ball = ball
+    report.court = court
     output = Path(out_dir)
     annotated = write_annotated_video(path, output / "annotated.mp4", first, main.strokes,
                                       sequences=selected, strokes_by_player=strokes, ball=ball,
+                                      court=court, locked_players=info.get("locked_players", ()),
                                       use_pipeline=config.use_pipeline)
     report.output_files["annotated_video"] = str(annotated)
     elapsed = perf_counter() - started
     report.metadata.update(total_seconds=elapsed, total_fps=report.frame_count/elapsed)
     export_report(report, output)
     return report
+
+
+def _ball_pass(path, sequences, court, table, config, info, factory):
+    if (config.mode in ("gpu", "hybrid") and config.ball_device != "cpu"
+            and "gpu_status" not in info and config.ball_backend != "motion_cpu"):
+        info["gpu_status"] = pose.gpu_status()
+    first = next(iter(sequences.values()))
+
+    def run(settings, create):
+        with ExitStack() as stack:
+            detector = create_detector(settings, info, create)
+            if hasattr(detector, "close"):
+                stack.callback(detector.close)
+            if info["ball_device"] == "gpu":
+                if settings.ball_device == "cpu" or settings.mode in ("cpu", "api"):
+                    raise ValueError("所选 CPU 模式不支持 GPU 球检测器")
+                info["gpu_name"] = info.get("gpu_status", {}).get("gpu_name")
+            elif settings.ball_device == "gpu":
+                raise RuntimeError("GPU 球检测需要本地球权重或 GPU 检测器")
+            return detect_ball(path, first, table, detector, court=court, players=sequences,
+                               config=settings, info=info)
+
+    try:
+        return run(config, factory)
+    except Exception as exc:
+        auto = config.ball_backend == config.ball_device == "auto" and factory is None
+        if config.mode != "hybrid" and not (config.mode == "gpu" and auto):
+            raise
+        if info["ball_backend"] == "motion_cpu":
+            raise
+        info["ball_fallback"] = f"球检测器不可用，回退 CPU：{exc}"
+        if info["pose_device"] == "cpu":
+            info["gpu_name"] = None
+    return run(replace(config, ball_device="cpu", ball_backend="motion_cpu"), None)
+
+
+def _analyze_clip(path, config, backend, info, *, enable_reid, track_ball, table,
+                  ball_detector_factory, **options):
+    start = perf_counter()
+    court = detect_court(path, table=table, court_roi=config.court_roi)
+    sequences, _ = scheduled_analysis(path, config, backend, info, court=court,
+                                      enable_reid=enable_reid, **options)
+    if set(config.preview_ids) - sequences.keys():
+        raise ValueError("首帧未检测到所选编号，请重新预览并选择球员")
+    if config.refine_pose:
+        sequences = refine_sequences(path, sequences)
+    if config.smooth_landmarks:
+        sequences = {k: smooth_sequence(s, beta=4 / _pose_scale(s)**2) for k, s in sequences.items()}
+    info.update(smooth_landmarks=config.smooth_landmarks, refine_pose=config.refine_pose,
+                preview_ids=config.preview_ids, max_players=config.max_players)
+    ball = None
+    if track_ball:
+        ball = _ball_pass(path, sequences, court, table, config, info, ball_detector_factory)
+    info["analysis_seconds"] = perf_counter() - start
+    return sequences, ball, court
 
 
 def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe",
@@ -143,14 +218,16 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
     started = perf_counter()
     options = dict(enable_reid=enable_reid, track_ball=track_ball, table=table,
                    ball_detector_factory=ball_detector_factory, **pose_options)
-    sequences, ball = scheduled_analysis(video_path, config, backend, info, **options)
+    sequences, ball, court = _analyze_clip(video_path, config, backend, info, **options)
     reference = ref_ball = None
     if reference_video is not None:
         info.update(reference_video=str(reference_video), reference_compute={})
-        reference, ref_ball = scheduled_analysis(reference_video, config, backend, info["reference_compute"],
-                                                 **options)
+        ref_config = replace(config, preview_ids=(), court_roi=None)
+        reference, ref_ball, ref_court = _analyze_clip(reference_video, ref_config, backend,
+                                                      info["reference_compute"], **options)
+        info["reference_compute"]["court"] = ref_court
     return _finish(video_path, out_dir, sequences, info, config, target_players, ball, started,
-                   reference, ref_ball)
+                   court, reference, ref_ball)
 
 
 def _synthetic_sequence(frame_count: int = 90) -> PoseSequence:
@@ -199,18 +276,22 @@ def demo(out_dir="out_demo", *, target_players="all", enable_reid=False, track_b
     started = perf_counter()
     first, second = _demo_player(False), _demo_player(True)
     source = make_synthetic_video(Path(out_dir) / "demo.mp4", first, second)
-    tracker = PlayerTracker(first.fps, enable_reid)
+    table = TableConfig(320, 264, 287, 400)
+    court = detect_court(source, table, (120, 287, 520, 306))
+    tracker = PlayerTracker(first.fps, enable_reid, court=court)
     history = []
     for i, _, image in read_video(source):
         poses = [first.frames[i], second.frames[i]]
         history.append(tracker.update(i, poses[::-1] if i % 2 else poses, image))
-    sequences = stable_sequences(history, first.fps, first.width, first.height)
     info = dict(mode="synthetic-demo", template="auto", pose_device="synthetic",
                 backend="synthetic", enable_reid=enable_reid)
+    sequences = stable_sequences(history, first.fps, first.width, first.height,
+                                 court=court, max_players=2, info=info)
     info.update(ball_device="cpu" if track_ball else "off",
                 ball_backend="motion_cpu" if track_ball else "off")
-    ball = detect_ball(source, first, TableConfig(320, 264, 287, 400)) if track_ball else None
-    return _finish(source, out_dir, sequences, info, ComputeConfig(), target_players, ball, started)
+    ball = (detect_ball(source, first, table, court=court, players=sequences, info=info)
+            if track_ball else None)
+    return _finish(source, out_dir, sequences, info, ComputeConfig(), target_players, ball, started, court)
 
 
 run_demo = demo
