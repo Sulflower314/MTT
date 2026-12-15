@@ -1,14 +1,15 @@
-"""球员身份关联、主对打者筛选和首帧选人预览。"""
+"""球员身份关联、主对打者筛选和锚点选人预览。"""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from itertools import combinations, islice
+from math import isfinite
 
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from .models import ComputeConfig, PlayerClothingProfile, PoseFrame, PoseSequence
+from .models import ComputeConfig, PlayerClothingProfile, PoseFrame, PoseSequence, PreviewAnchor
 
 
 _TORSO = ("left_shoulder", "right_shoulder", "left_hip", "right_hip")
@@ -221,11 +222,13 @@ class _Track:
 class _TrackedFrame(dict):
     """帧仍可作普通字典使用，锁定状态随历史传给 stable_sequences。"""
 
-    __slots__ = ("locked_ids",)
+    __slots__ = ("locked_ids", "profiles", "candidates")
 
     def __init__(self):
         super().__init__()
         self.locked_ids = ()
+        self.profiles = {}
+        self.candidates = ()
 
 
 class PlayerTracker:
@@ -239,7 +242,7 @@ class PlayerTracker:
         self.short_gap = max(3, round(.5 * fps))
         self.reconnect_gap = max(1, int(_RECONNECT_SECONDS * fps))
 
-    def _motion_cost(self, track, candidate, predicted, index):
+    def _motion_cost(self, track, candidate, predicted, index, *, frozen=False):
         gap = index - track.last
         height = track.box[1, 1] - track.box[0, 1]
         box_height = candidate.box[1, 1] - candidate.box[0, 1]
@@ -266,7 +269,7 @@ class PlayerTracker:
                 return _INVALID_COST
             continuous = (gap <= 2 and not candidate.covered and distance < .5 * radius
                           and _iou(shifted_box, candidate.box) > .42)
-            if difference > (.68 if continuous else .43) or (candidate.covered and difference > .32):
+            if difference > (.68 if continuous and not frozen else .43) or (candidate.covered and difference > .32):
                 return _INVALID_COST
             if all(part is not None for part in candidate.clothing):
                 cost -= .25 * max(0., 1 - difference / .20)
@@ -291,9 +294,29 @@ class PlayerTracker:
                     candidate.legacy_color = _legacy_appearance(image, candidate.torso)
                 if self.enable_reid and self.face_hook is not None:
                     candidate.face = self.face_hook(image, candidate.pose)
+        return self._associate(index, candidates)
 
+    def _associate(self, index, candidates, *, seeds=None, frozen=False):
         self.active = {key: t for key, t in self.active.items()
                        if index - t.last <= (self.reconnect_gap if t.profile.locked else self.short_gap)}
+        if seeds:
+            seeded = _TrackedFrame()
+            fixed = set()
+            for key, candidate, clothing in seeds:
+                filters = tuple(_kalman(value) for value in candidate.center)
+                track = self.active[key] = _Track(candidate.center, candidate.box, index, index, filters)
+                if all(part is not None for part in clothing):
+                    track.profile = PlayerClothingProfile(*clothing, samples=1, locked=True)
+                    track.anchor = clothing
+                seeded[key] = candidate.pose
+                fixed.add(id(candidate.pose))
+            # 固定锚点观测，同时让已有轨迹处理同帧未占用的候选。
+            reserved = {key: self.active.pop(key) for key in seeded}
+            result = self._associate(index, [c for c in candidates if id(c.pose) not in fixed], frozen=True)
+            self.active.update(reserved)
+            result.update(seeded)
+            return result
+
         ids = list(self.active)
         horizon = max(1, round(.35 * self.fps))
         predictions = [t.predict(index, horizon) for t in self.active.values()]
@@ -303,7 +326,7 @@ class PlayerTracker:
         costs = np.full((len(ids), len(candidates)), _INVALID_COST)
         for row, (track, predicted) in enumerate(zip(self.active.values(), predictions)):
             for col, candidate in enumerate(candidates):
-                costs[row, col] = self._motion_cost(track, candidate, predicted, index)
+                costs[row, col] = self._motion_cost(track, candidate, predicted, index, frozen=frozen)
 
         viable = costs < _INVALID_COST
         competing_rows = viable.sum(axis=0)
@@ -332,11 +355,15 @@ class PlayerTracker:
                    if costs[row, col] < _INVALID_COST}
 
         result = _TrackedFrame()
+        if not frozen:
+            result.candidates = candidates
         for col, candidate in enumerate(candidates):
             if col in ambiguous:
                 continue
             key = matches.get(col)
             if key is None:
+                if frozen:
+                    continue
                 key = self.next_id
                 self.next_id += 1
                 filters = tuple(_kalman(value) for value in candidate.center)
@@ -348,13 +375,15 @@ class PlayerTracker:
                 track.legacy_color = candidate.legacy_color
             if candidate.face is not None and (not candidate.covered or track.face is None):
                 track.face = candidate.face
-            if candidate.confident and not candidate.covered and competing_rows[col] <= 1:
+            if not frozen and candidate.confident and not candidate.covered and competing_rows[col] <= 1:
                 # 近期漏检的人仍可能遮挡当前样本，检查其预测框。
                 covered = any(other_key != key and _overlap(candidate.box, box) > .18
                               for other_key, box in recent_boxes.items())
                 if not covered:
                     track.learn_clothing(candidate.clothing)
             result[key] = candidate.pose
+            if not frozen and (track.anchor is not None or track.profile.samples):
+                result.profiles[key] = track.anchor or (track.profile.upper, track.profile.lower)
         result.locked_ids = tuple(key for key in result if self.active[key].profile.locked)
         return result
 
@@ -459,12 +488,139 @@ def _choose_players(stable, tracks, court, fps, width, height, frame_count, limi
     return chosen
 
 
+class TrackingIdentities:
+    """跨片段保存固定衣着，位置仅在原机位用于续接。"""
+
+    def __init__(self, anchor=None, preview_ids=()):
+        self.anchor = anchor
+        self.selected = tuple(preview_ids)
+        self.templates = {}
+        self.positions = {}
+        self.local_ids = {}
+        self.next_id = 1
+        if anchor is not None:
+            numbers = self.selected or anchor.ids
+            self.next_id = max(numbers, default=0) + 1
+            for number in numbers:
+                profile = anchor.clothing.get(number)
+                self.templates[number] = (profile.upper, profile.lower) if profile else (None, None)
+                if number in anchor.centers and anchor.court.width > 0 and anchor.court.height > 0:
+                    self.positions[anchor.scene_id, number] = (
+                        np.asarray(anchor.centers[number]) / [anchor.court.width, anchor.court.height])
+
+
+def _assign(costs, margin):
+    """只接受两侧均有足够优势的一对一匹配。"""
+    matches = []
+    for row, col in zip(*linear_sum_assignment(costs)):
+        cost = costs[row, col]
+        if cost >= _INVALID_COST:
+            continue
+        alternatives = np.concatenate((np.delete(costs[row], col), np.delete(costs[:, col], row)))
+        if np.any(alternatives < cost + margin):
+            continue
+        matches.append((row, col))
+    return matches
+
+
+def _anchor_tracks(tracks, templates, profiles, numbers, anchor, offset, fps, width, height):
+    keys = list(tracks)
+    costs = np.full((len(numbers), len(keys)), _INVALID_COST)
+    observations = {}
+    radius = max(1, round(.5 * fps))
+    target = anchor.frame_index - offset
+    scale = np.array([width, height])
+    for row, number in enumerate(numbers):
+        if number not in anchor.centers:
+            continue
+        center = np.asarray(anchor.centers[number]) / scale
+        rect = anchor.boxes.get(number)
+        box = np.reshape(rect, (2, 2)) / scale if rect is not None else None
+        for col, key in enumerate(keys):
+            difference = _clothing_distance(templates[number], profiles.get(key, (None, None)))
+            for sample in tracks[key]:
+                index, _, position, bounds = sample
+                gap = abs(index - target)
+                if gap > radius or (difference is not None and difference > .44):
+                    continue
+                distance = float(np.linalg.norm(position - center))
+                if distance > .09 + .15 * gap / radius:
+                    continue
+                overlap = _iou(box, bounds) if box is not None else 0.
+                cost = 2 * distance + .22 * (1 - overlap) + .18 * gap / radius
+                cost += .65 * difference if difference is not None else .12
+                if cost < costs[row, col]:
+                    costs[row, col] = cost
+                    observations[row, col] = sample
+    return [(numbers[row], keys[col], observations[row, col]) for row, col in _assign(costs, .07)]
+
+
+def _anchored_frames(history, matches, templates, fps, court):
+    seeds = {}
+    for number, _, (index, frame, center, box) in matches:
+        candidate = next((c for c in getattr(history[index], "candidates", ()) if c.pose is frame),
+                         _Candidate(frame, center, box, np.empty(0)))
+        seeds.setdefault(index, []).append((number, candidate, templates[number]))
+    output = [{} for _ in history]
+    for direction in (1, -1):
+        tracker = PlayerTracker(fps, court=court)
+        start = min(seeds) if direction == 1 else max(seeds)
+        stop = len(history) if direction == 1 else -1
+        for step, index in enumerate(range(start, stop, direction)):
+            candidates = getattr(history[index], "candidates", ())
+            if not candidates and history[index]:
+                candidates = _sorted_candidates(history[index].values(), court)
+            output[index].update(tracker._associate(step, candidates, seeds=seeds.get(index), frozen=True))
+    return output
+
+
+def _continue_identities(identities, track_profiles, tracks, chosen, scene_id, limit, numbered):
+    numbers = list(identities.templates)
+    local = identities.local_ids.get(scene_id, ())
+    keys = list(dict.fromkeys([*chosen, *track_profiles]))
+    costs = np.full((len(numbers) + len(local), len(keys)), _INVALID_COST)
+    candidates = numbers + list(local)
+    for row, number in enumerate(candidates):
+        expected = identities.templates.get(number, (None, None))
+        position = identities.positions.get((scene_id, number))
+        for col, key in enumerate(keys):
+            observed = track_profiles.get(key, (None, None))
+            if all(part is not None for part in (*expected, *observed)):
+                distances = [_clothing_distance((a,), (b,)) for a, b in zip(expected, observed)]
+                if max(distances) <= .36:
+                    costs[row, col] = .55 * distances[0] + .45 * distances[1]
+                continue
+            if position is not None:
+                center = tracks[key][0][2]
+                distance = np.linalg.norm(position - center)
+                if distance < .12:
+                    costs[row, col] = .25 + distance
+    continued = [(candidates[row], keys[col]) for row, col in _assign(costs, .08)]
+    continued.sort()
+    continued = continued[:limit]
+    matched_numbers = {n for n, _ in continued}
+    matched_keys = {key for _, key in continued}
+    ambiguous = len(set(numbers) & matched_numbers) < min(limit, len(numbers))
+    if not identities.selected:
+        for key in chosen:
+            if len(continued) >= limit:
+                break
+            if key in matched_keys:
+                continue
+            number = identities.next_id
+            identities.next_id += 1
+            continued.append((number, key))
+            identities.local_ids.setdefault(scene_id, []).append(number)
+    return continued if candidates else numbered, ambiguous
+
+
 def stable_sequences(history, fps, width, height, *, court=None, max_players=None,
-                     preview_ids=(), info=None):
+                     preview_ids=(), info=None, identities=None, scene_id=1, frame_offset=0):
     """选出主对打者，保留选人编号并按帧对齐实测姿态。"""
-    tracks, locked = {}, set()
+    tracks, locked, profiles = {}, set(), {}
     for index, frame in enumerate(history):
         locked.update(getattr(frame, "locked_ids", ()))
+        profiles.update(getattr(frame, "profiles", {}))
         for key, pose in frame.items():
             geometry = _geometry(pose, court)
             if geometry is not None:
@@ -489,6 +645,53 @@ def stable_sequences(history, fps, width, height, *, court=None, max_players=Non
 
         numbered = list(enumerate(sorted(chosen, key=position), 1))
 
+    if identities is not None:
+        anchor = identities.anchor
+        limit = max_players or 2
+        near = (anchor is not None and anchor.ids and scene_id == anchor.scene_id
+                and frame_offset - .5 * fps <= anchor.frame_index < frame_offset + len(history) + .5 * fps)
+        ambiguous = False
+        if near:
+            numbers = identities.selected or list(identities.templates)
+            matches = _anchor_tracks(tracks, identities.templates, profiles, numbers, anchor,
+                                     frame_offset, fps, width, height)
+            if not identities.selected:
+                preferred = {key: index for index, (_, key) in enumerate(numbered)}
+                matches.sort(key=lambda match: (preferred.get(match[1], limit), match[0]))
+            matches = sorted(matches[:limit])
+            ambiguous = len(matches) < min(len(numbers), limit)
+            if matches:
+                for number, key, _ in matches:
+                    if all(part is None for part in identities.templates[number]) and key in profiles:
+                        identities.templates[number] = profiles[key]
+                if not identities.selected and not ambiguous:
+                    matched_numbers = {n for n, _, _ in matches}
+                    identities.templates = {n: p for n, p in identities.templates.items() if n in matched_numbers}
+                history = _anchored_frames(history, matches, identities.templates, fps, court)
+                locked = {n for n, _, _ in matches
+                          if all(part is not None for part in identities.templates[n])}
+                numbered = [(n, n) for n, _, _ in matches]
+            elif identities.selected:
+                numbered = []
+            else:
+                numbered, _ = _continue_identities(identities, profiles, tracks, [k for _, k in numbered],
+                                                    scene_id, limit, numbered)
+        elif identities.templates or identities.local_ids:
+            chosen = [key for _, key in numbered]
+            numbered, ambiguous = _continue_identities(identities, profiles, tracks, chosen,
+                                                        scene_id, limit, numbered)
+        else:
+            for number, key in numbered:
+                identities.templates[number] = profiles.get(key, (None, None))
+            identities.next_id = max((n for n, _ in numbered), default=0) + 1
+        for number, key in numbered:
+            if key in tracks and not near:
+                if (number in identities.templates and key in locked and (scene_id, number) in identities.positions
+                        and any(part is None for part in identities.templates[number])):
+                    identities.templates[number] = profiles[key]
+                identities.positions[scene_id, number] = tracks[key][-1][2]
+        if info is not None:
+            info["identity_ambiguous"] = ambiguous
     if info is not None:
         info["locked_players"] = [number for number, key in numbered if key in locked]
     return {number: PoseSequence([frame.get(key) or PoseFrame(i, i / fps, [], width, height)
@@ -497,26 +700,51 @@ def stable_sequences(history, fps, width, height, *, court=None, max_players=Non
             for number, key in numbered}
 
 
-def preview_players(video_path, frame_index=0, *, config=None, table=None, backend="mediapipe"):
-    """标注指定帧上的候选人，首帧编号可直接用于 ComputeConfig.preview_ids。"""
+def preview_players(video_path, frame_index=None, *, time_sec=None, scene_id=1, frame_span=None,
+                    config=None, table=None, backend="mediapipe", court=None, session=None,
+                    **pose_options):
+    """标注原片锚点上的候选人，并用所在镜头估计球台。"""
     from . import pose, video
     from .court import detect_court
 
-    if type(frame_index) is not int or frame_index < 0:
+    if time_sec is not None and (frame_index is not None or not isfinite(time_sec) or time_sec < 0):
+        raise ValueError("请指定帧号或非负预览时间")
+    if frame_index is not None and (type(frame_index) is not int or frame_index < 0):
         raise ValueError("预览帧号须为非负整数")
     config = config or ComputeConfig()
-    with closing(video.read_video(video_path)) as frames:
-        row = next(islice(frames, frame_index, None), None)
-    if row is None:
-        raise ValueError(f"视频没有第 {frame_index} 帧")
-    _, seconds, image = row
-    court = detect_court(video_path, table=table, court_roi=config.court_roi)
+    if frame_index is None and time_sec is None:
+        frame_index = frame_span.start_frame if frame_span else 0
+    if time_sec is None and frame_span is None and frame_index <= 2:
+        with closing(video.read_video(video_path)) as frames:
+            row = next(islice(frames, frame_index, None), None)
+        if row is None:
+            raise ValueError(f"视频没有第 {frame_index} 帧")
+        _, seconds, image = row
+    else:
+        info = video.probe_video(video_path)
+        if time_sec is not None:
+            frame_index = int(time_sec * info.fps + 1e-9)
+        if frame_span is not None and frame_index not in frame_span:
+            raise ValueError("预览锚点不在所选机位内")
+        image = video.read_frame_at(video_path, frame_index=frame_index)
+        seconds = frame_index / info.fps
+    scope = dict(anchor_frame=frame_index, frame_span=frame_span) if frame_index or frame_span else {}
+    if court is None:
+        court = detect_court(video_path, table=table, court_roi=config.court_roi, **scope)
     timestamp = round(seconds * 1000)
-    gpu = config.mode in ("gpu", "hybrid") and config.pose_device != "cpu"
+    gpu = (config.mode in ("gpu", "hybrid") and config.pose_device != "cpu"
+           and not (session is not None and session.pose_fallback))
 
     def estimate(name, use_gpu):
-        info = {"gpu_status": pose.gpu_status()} if use_gpu else {}
-        with closing(pose._estimator(name, use_gpu, config, info, {})) as estimator:
+        info = {}
+        if use_gpu and session is not None:
+            info["gpu_status"] = session.status()
+            resource = nullcontext(session.estimator(name, config, info, pose_options))
+        else:
+            if use_gpu:
+                info["gpu_status"] = pose.gpu_status()
+            resource = closing(pose._estimator(name, use_gpu, config, info, pose_options))
+        with resource as estimator:
             detected = estimator.estimate(image, timestamp)
             poses = [detected] if isinstance(detected, PoseFrame) else detected or []
             if any(len(person.landmarks) != 33 for person in poses):
@@ -529,6 +757,8 @@ def preview_players(video_path, frame_index=0, *, config=None, table=None, backe
         except Exception as exc:
             if config.mode == "gpu":
                 raise RuntimeError(f"GPU 姿态后端 {config.gpu_backend} 不可用：{exc}") from exc
+            if session is not None:
+                session.pose_fallback = f"{config.gpu_backend} 不可用，回退 CPU：{exc}"
             poses = estimate(backend, False)
     else:
         poses = estimate(backend, False)
@@ -540,12 +770,25 @@ def preview_players(video_path, frame_index=0, *, config=None, table=None, backe
         if annotated is not None:
             preview = annotated
     height, width = preview.shape[:2]
-    numbers = []
+    anchor = PreviewAnchor(frame_index, scene_id, preview, [], court)
     color = (65, 225, 255)
-    for number, candidate in enumerate(_sorted_candidates(poses, court), 1):
+    candidates = _sorted_candidates(poses, court)
+    for number, candidate in enumerate(candidates, 1):
         (x, y), (u, v) = np.rint(candidate.box * [width - 1, height - 1]).astype(int)
         cv2.rectangle(preview, (x, y), (u, v), color, 2)
         cv2.putText(preview, str(number), (x, max(18, y - 5)), cv2.FONT_HERSHEY_SIMPLEX,
                     .65, color, 2, cv2.LINE_AA)
-        numbers.append(number)
-    return preview, numbers, court
+        anchor.ids.append(number)
+        anchor.boxes[number] = tuple(map(float, (candidate.box * [width, height]).ravel()))
+        anchor.centers[number] = tuple(map(float, candidate.center * [width, height]))
+        clothing, confident = _clothing(image, candidate.pose)
+        if confident and all(part is not None for part in clothing) and not any(
+                other is not candidate and _overlap(other.box, candidate.box) > .18 for other in candidates):
+            anchor.clothing[number] = PlayerClothingProfile(*clothing, samples=1, locked=True)
+        scores = _zone_scores(candidate.center, candidate.box, court)
+        if scores.size and scores.max() >= .38:
+            side = ("left", "right") if court.orientation == "side" else ("far", "near")
+            zone = int(np.argmax(scores))
+            if zone < len(side):
+                anchor.positions[number] = side[zone]
+    return anchor

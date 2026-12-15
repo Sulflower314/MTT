@@ -1,14 +1,16 @@
 """流式视频读写、骨架和阶段标注。"""
 
 import math
+from bisect import bisect_right
 from contextlib import contextmanager
+from operator import attrgetter
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from .runtime import run_pipeline
-from .models import MEDIAPIPE_LANDMARK_NAMES, PoseSequence
+from .models import FrameSpan, MEDIAPIPE_LANDMARK_NAMES, PoseSequence, VideoInfo
 
 BONES = ((11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23),
          (12, 24), (23, 24), (23, 25), (25, 27), (24, 26), (26, 28),
@@ -38,6 +40,123 @@ def _fps(cap):
 def video_fps(path):
     with _capture(path) as cap:
         return _fps(cap)
+
+
+def _video_info(cap):
+    fps = _fps(cap)
+    values = [cap.get(prop) for prop in (cv2.CAP_PROP_FRAME_COUNT, cv2.CAP_PROP_FRAME_WIDTH,
+                                        cv2.CAP_PROP_FRAME_HEIGHT)]
+    if any(not math.isfinite(value) or value < 1 for value in values):
+        raise RuntimeError("视频帧数或尺寸无效")
+    return VideoInfo(fps, *map(int, values))
+
+
+def probe_video(path) -> VideoInfo:
+    """读取原片元数据，无需解码画面。"""
+    with _capture(path) as cap:
+        return _video_info(cap)
+
+
+def _grab_frames(cap, count):
+    return all(cap.grab() for _ in range(count))
+
+
+def _seek_and_grab(cap, path, frame_index, fps):
+    # 先定位到目标之前，再使用实际解码后报告的帧位置向前校准。
+    seek_frame = max(0, frame_index - max(1, round(fps / 2)))
+    if cap.set(cv2.CAP_PROP_POS_FRAMES, seek_frame) and cap.grab():
+        position = cap.get(cv2.CAP_PROP_POS_FRAMES)
+        if 1 <= position <= frame_index + 1 and position == int(position):
+            if _grab_frames(cap, frame_index + 1 - int(position)):
+                return True
+    # 跳转不受支持、越过目标或解码失败时，从已知的原片起点校准。
+    return cap.open(str(path)) and _grab_frames(cap, frame_index + 1)
+
+
+def _read_frames(cap, path, fps, indices):
+    next_frame = 0
+    for index in indices:
+        gap = index - next_frame
+        if gap <= 2.5 * fps:
+            ok = _grab_frames(cap, gap + 1)
+        else:
+            ok = _seek_and_grab(cap, path, index, fps)
+        ok, image = cap.retrieve() if ok else (False, None)
+        if not ok or image is None:
+            raise RuntimeError(f"无法解码第 {index} 帧：{path}")
+        yield index, index / fps, image
+        next_frame = index + 1
+
+
+def read_frame_at(path, frame_index=None, time_sec=None):
+    """读取一帧 BGR 图。秒数定位到该时刻正在显示的帧。"""
+    if frame_index is not None and time_sec is not None:
+        raise ValueError("帧号和秒数只能指定一个")
+    with _capture(path) as cap:
+        info = _video_info(cap)
+        if time_sec is not None:
+            if not 0 <= time_sec < info.duration_sec:
+                raise ValueError("时间超出视频范围")
+            frame_index = math.floor(time_sec * info.fps + 1e-9)
+            frame_index = min(frame_index, info.frame_count - 1)
+        if frame_index is None:
+            frame_index = 0
+        if type(frame_index) is not int or not 0 <= frame_index < info.frame_count:
+            raise ValueError("帧号超出视频范围")
+        ok = _seek_and_grab(cap, path, frame_index, info.fps) if frame_index else cap.grab()
+        ok, image = cap.retrieve() if ok else (False, None)
+        if not ok or image is None:
+            raise RuntimeError(f"无法解码第 {frame_index} 帧：{path}")
+        return image
+
+
+def read_video_range(path, frame_span=None, end_frame=None, *, start_frame=None):
+    """按原片半开区间读帧，支持 FrameSpan 或起止帧号。"""
+    if start_frame is not None:
+        if frame_span is not None:
+            raise ValueError("帧范围和起始帧只能指定一个")
+        frame_span = start_frame
+    if not isinstance(frame_span, FrameSpan):
+        frame_span = FrameSpan(frame_span, end_frame)
+    elif end_frame is not None:
+        raise ValueError("已有帧范围时无需再指定结束帧")
+    yield from read_video_spans(path, (frame_span,))
+
+
+def sample_video(path, start_frame=None, end_frame=None, sample_fps=6.0, *, frame_span=None):
+    """按目标帧率均匀采样，保留原片帧号和秒数。"""
+    if not 0 < sample_fps < math.inf:
+        raise ValueError("采样帧率须为有限正数")
+    if frame_span is not None and (start_frame is not None or end_frame is not None):
+        raise ValueError("帧范围和起止帧只能指定一种")
+    with _capture(path) as cap:
+        info = _video_info(cap)
+        if frame_span is None:
+            start = 0 if start_frame is None else start_frame
+            end = info.frame_count if end_frame is None else end_frame
+            frame_span = FrameSpan(start, end)
+        if frame_span.end_frame > info.frame_count:
+            raise ValueError("帧范围超出视频")
+        rate = min(sample_fps, info.fps)
+        count = max(1, math.ceil(len(frame_span) * (rate / info.fps)))
+        # 每个取样点单独换算，避免固定整数步长造成累计漂移。
+        indices = (frame_span.start_frame + round(n / rate * info.fps) for n in range(count))
+        yield from _read_frames(cap, path, info.fps, (i for i in indices if i < frame_span.end_frame))
+
+
+def read_video_spans(path, spans):
+    """按顺序读原片选段，一次打开解码器，按间隔决定 grab 或 seek。"""
+    spans = tuple(spans)
+    if not spans:
+        return
+    if any(left.end_frame > right.start_frame for left, right in zip(spans, spans[1:])):
+        raise ValueError("片段须按时间排序且不能重叠")
+    with _capture(path) as cap:
+        info = _video_info(cap)
+        if spans[-1].end_frame > info.frame_count:
+            raise ValueError("帧范围超出视频")
+        indices = (i for span in spans for i in range(span.start_frame, span.end_frame))
+        yield from _read_frames(cap, path, info.fps, indices)
 
 
 def read_video(path):
@@ -177,9 +296,9 @@ def _draw_player(image, pose, number, label, scale, locked=False):
     cv2.putText(image, text, (left+3, base), font, scale*.72, color, 1, cv2.LINE_AA)
 
 
-def _draw_ball(image, points, events, i, scale):
+def _draw_ball(image, points, events, i, scale, start_frame=0):
     previous = None
-    for j in range(i-11, i+1):
+    for j in range(max(start_frame, i-11), i+1):
         point = points.get(j)
         if not point:
             previous = None
@@ -196,13 +315,53 @@ def _draw_ball(image, points, events, i, scale):
         previous = xy
 
 
+def _segment_at(segments, frame):
+    index = bisect_right(segments, frame, key=attrgetter("start_frame")) - 1
+    if index < 0:
+        return None, 0
+    segment = segments[index]
+    if frame >= segment.end_frame:
+        return None, segment.end_frame
+    return segment, segment.start_frame
+
+
+def _timecode(seconds):
+    whole, milliseconds = divmod(round(seconds * 1000), 1000)
+    minutes, seconds = divmod(whole, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
+
+
 def write_annotated_video(input_path, output_path, sequence, strokes, *,
                           sequences=None, strokes_by_player=None, ball=None, use_pipeline=True,
-                          court=None, locked_players=()) -> Path:
+                          court=None, locked_players=(), timeline=None, export_mode="compact",
+                          scenes=(), rallies=()) -> Path:
     path = Path(output_path)
     if path.resolve() == Path(input_path).resolve():
         raise ValueError("标注视频不能覆盖输入视频")
+    if export_mode not in ("compact", "full"):
+        raise ValueError("导出模式仅支持 compact、full")
     sequences = sequences or {1: sequence}
+    scenes, rallies = tuple(scenes), tuple(rallies)
+    frames = read_video(input_path)
+    w, h, fps = sequence.width, sequence.height, sequence.fps
+    pose_count = output_count = len(sequence.frames)
+    if timeline is not None:
+        info = probe_video(input_path)
+        w, h, fps = info.width, info.height, info.fps
+        pose_count = timeline.frame_count
+        if timeline.spans and timeline.spans[-1].end_frame > info.frame_count:
+            raise ValueError("导出帧范围超出视频")
+        if export_mode == "compact":
+            if not pose_count:
+                raise ValueError("紧凑导出需要至少一帧")
+            frames = read_video_spans(input_path, timeline.spans)
+            output_count = pose_count
+        else:
+            output_count = info.frame_count
+    if len(sequence.frames) != pose_count or any(len(seq.frames) != pose_count for seq in sequences.values()):
+        raise RuntimeError("视频帧数与姿态序列不一致")
+
     labels = {(key, i): (n, s) for key, items in (strokes_by_player or {1: strokes}).items()
               for n, s in enumerate(items, 1) for i in range(s.start_frame, s.end_frame + 1)}
     points, events = {}, {}
@@ -211,27 +370,45 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
         events.update({e["frame"]: "NET" for e in ball.crossings})
         events.update({j: "BOUNCE" for j in ball.bounces})
         events.update({j: f"HIT P{k}" for j, k in ball.contacts.items()})
-    w, h = sequence.width, sequence.height
     scale = min(w / 1050, h / 480)
-    with _writer(path, sequence.fps, w, h) as writer:
+    with _writer(path, fps, w, h) as writer:
         count = 0
+
         def draw(item):
             i, t, image = item
-            if i >= len(sequence.frames) or image.shape[:2] != (h, w):
+            pose_index, span_start = i, 0
+            if timeline is not None:
+                local = timeline.original_to_local(i)
+                if local is None:
+                    pose_index = None
+                else:
+                    segment_index, local_frame = local
+                    pose_index = timeline.offsets[segment_index] + local_frame
+                    span_start = timeline.spans[segment_index].start_frame
+            if image.shape[:2] != (h, w) or (pose_index is not None and pose_index >= pose_count):
                 raise RuntimeError("视频与姿态序列不匹配")
-            text = f"MTT   {t:05.2f}s"
-            if ball and ball.speed_m_s is not None:
-                text += f"     ~{ball.speed_m_s:.1f} m/s    {ball.spin}"
-            if not any(seq.frames[i].landmarks for seq in sequences.values()):
-                text += "   NO POSE"
+
+            scene, scene_start = _segment_at(scenes, i)
+            rally, rally_start = _segment_at(rallies, i)
+            text = f"MTT   {_timecode(t)}" if timeline is not None else f"MTT   {t:05.2f}s"
+            if scene is not None:
+                text += f"   CAM {scene.scene_id}"
+            if rally is not None:
+                text += f"   RALLY {rally.rally_id}"
+            if pose_index is not None:
+                if ball and ball.speed_m_s is not None:
+                    text += f"     ~{ball.speed_m_s:.1f} m/s    {ball.spin}"
+                if not any(seq.frames[pose_index].landmarks for seq in sequences.values()):
+                    text += "   NO POSE"
             cv2.rectangle(image, (0, 0), (w, round(55 * scale)), (50, 40, 25), -1)
             cv2.putText(image, text, (10, round(38 * scale)), cv2.FONT_HERSHEY_SIMPLEX,
                         scale, (240, 255, 243), max(1, round(scale * 2)), cv2.LINE_AA)
-            draw_court(image, court)
-            for key, seq in sequences.items():
-                _draw_player(image, seq.frames[i], key, labels.get((key, i)), scale,
-                             key in locked_players)
-            _draw_ball(image, points, events, i, scale)
+            if pose_index is not None:
+                draw_court(image, scene.court if scene is not None else court)
+                for key, seq in sequences.items():
+                    _draw_player(image, seq.frames[pose_index], key, labels.get((key, i)), scale,
+                                 key in locked_players)
+                _draw_ball(image, points, events, i, scale, max(span_start, scene_start, rally_start))
             return image
 
         def encode(image):
@@ -239,8 +416,8 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
             writer.write(image)
             count += 1
 
-        run_pipeline(read_video(input_path), draw, encode, use_pipeline)
-        if count != len(sequence.frames):
+        run_pipeline(frames, draw, encode, use_pipeline)
+        if count != output_count:
             raise RuntimeError("视频帧数与姿态序列不一致")
     return path
 

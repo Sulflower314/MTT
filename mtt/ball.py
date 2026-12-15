@@ -222,6 +222,9 @@ class MotionDetector:
     device = "cpu"
 
     def __init__(self):
+        self.reset()
+
+    def reset(self):
         self._motion = _MotionHistory()
         self._static_rejected = 0
 
@@ -426,8 +429,11 @@ class TrackNetBallDetector:
             raise RuntimeError("TrackNet 输出应为 N×H×W 或 N×(1/3)×H×W 热力图")
         return [[] for _ in range(missing)] + [_peak(m, im) for m, im in zip(heat, images[missing:])]
 
-    def close(self):
+    def reset(self):
         self.tail.clear()
+
+    def close(self):
+        self.reset()
         self.session = self.model = None
 
 
@@ -1008,7 +1014,8 @@ def _distinct_frames(frames):
         yield i, first, None, end-i
 
 
-def track_ball(path, sequence, table=None, detector=None, *, court=None, players=None, config=None, info=None):
+def track_ball(path, sequence, table=None, detector=None, *, court=None, players=None,
+               config=None, info=None, frame_span=None):
     """使用调用方提供的检测器。省略检测器时沿用旧的 CPU 默认行为。"""
     detector = MotionDetector() if detector is None else detector
     config = config or ComputeConfig()
@@ -1020,10 +1027,16 @@ def track_ball(path, sequence, table=None, detector=None, *, court=None, players
     supplement = getattr(detector, "device", "cpu") == "gpu"
     motion = detector._motion if cpu_motion else _MotionHistory()
     search = None
-    with closing(read_video(path)) as source:
+    if frame_span is not None:
+        from .video import read_video_range
+        source = read_video_range(path, frame_span.start_frame, frame_span.end_frame)
+    else:
+        source = read_video(path)
+    with closing(source):
+        local = ((i, i / sequence.fps, image) for i, (_, _, image) in enumerate(source))
         # 自定义逐帧检测器沿用逐帧输入契约。内置运动分支依赖不同的画面。
-        frames = (_distinct_frames(source) if cpu_motion or supplement else
-                  ((i, image, None, 0) for i, _, image in source))
+        frames = (_distinct_frames(local) if cpu_motion or supplement else
+                  ((i, image, None, 0) for i, _, image in local))
         while batch := list(islice(frames, config.batch_size if batch_detect else 1)):
             images = [image for _, image, _, _ in batch]
             if cpu_motion:
@@ -1056,6 +1069,8 @@ def track_ball(path, sequence, table=None, detector=None, *, court=None, players
                         if not any(near(xy) for xy, *_ in filters.accepted):
                             filters.add(roi_detect(image, center), near=near, roi=True)
                 search.update(index, filters.finish())
+    if frame_span is not None and diagnostics.total_frames != len(frame_span):
+        raise RuntimeError("追球选区解码不完整")
     if search is None:
         track = BallTrack(diagnostics=diagnostics)
     else:

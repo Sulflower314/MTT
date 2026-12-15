@@ -9,7 +9,7 @@ from html import escape
 from pathlib import Path
 from typing import Any, Iterable
 
-from .models import AnalysisReport, ComparisonResult, PoseSequence, Stroke, StrokeMetrics, dataclass_to_dict
+from .models import AnalysisReport, ComparisonResult, PoseSequence, Stroke, StrokeMetrics
 
 
 def build_analysis_report(
@@ -43,7 +43,7 @@ def build_analysis_report(
 
 def _json_value(value: Any) -> Any:
     if is_dataclass(value):
-        return dataclass_to_dict(value)
+        return {field.name: _json_value(getattr(value, field.name)) for field in fields(value)}
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, dict):
@@ -83,7 +83,75 @@ FEATURES.update(COLUMNS)
 FEATURES.update(center_of_mass_x="髋部横移", shoulder_hip_twist="肩髋夹角°")
 
 
-def metric_table(report):
+def _seconds(value):
+    return "—" if value is None else f"{value:.3f}"
+
+
+def _time_range(start, end):
+    return "—" if start is None or end is None else f"{_seconds(start)} → {_seconds(end)}"
+
+
+def scene_table(scenes, rallies=()):
+    ranges = {}
+    for rally in rallies:
+        if rally.export_start_sec is not None:
+            entry = ranges.setdefault(rally.scene_id, [rally.export_start_sec, None])
+            entry[1] = rally.export_end_sec
+    return [{"机位": str(s.scene_id), "原片范围 s": _time_range(s.start_sec, s.end_sec),
+             "导出范围 s": _time_range(*ranges.get(s.scene_id, (None, None))),
+             "类型": s.kind, "主机位": "是" if s.is_primary else "否",
+             "球台": f"{s.table_confidence:.0%}" if s.has_table else "未识别",
+             "身份确认": "待确认" if s.identity_ambiguous else "—",
+             "统计": json.dumps(_json_value(s.stats), ensure_ascii=False) if s.stats else "—"}
+            for s in scenes]
+
+
+def rally_table(rallies):
+    return [{"回合": str(r.rally_id), "机位": str(r.scene_id),
+             "原片范围 s": _time_range(r.start_sec, r.end_sec),
+             "导出范围 s": _time_range(r.export_start_sec, r.export_end_sec),
+             "选择": "保留" if r.selected else "跳过", "状态": r.status, "原因": r.reason or "—"}
+            for r in rallies]
+
+
+def clip_overview(summary):
+    lines = []
+    if "start_sec" in summary and "end_sec" in summary:
+        lines.append(f"原片分析范围 {_time_range(summary['start_sec'], summary['end_sec'])} 秒")
+    if "kept_ratio" in summary:
+        ratio = summary["kept_ratio"]
+        lines.append(f"保留 {ratio:.1%} · 跳过 {1-ratio:.1%}"
+                     f" · 跳过空闲 {summary.get('skipped_idle_sec', 0):.2f} 秒")
+    modes = (("跳过模式", "skip_mode"), ("导出模式", "export_mode"),
+             ("机位模式", "scene_mode"), ("预设", "preset"))
+    if settings := [f"{label} {summary[key]}" for label, key in modes if key in summary]:
+        lines.append(" · ".join(settings))
+    return lines
+
+
+def export_frame(report, frame, rally=None):
+    """将原片帧映射到标注视频。紧凑导出跳过的帧没有对应帧。"""
+    if report.clip_summary.get("export_mode") == "full" or not report.rallies:
+        return frame
+    if rally is None or not rally.start_frame <= frame < rally.end_frame:
+        rally = next((r for r in report.rallies if r.start_frame <= frame < r.end_frame), None)
+    if rally is None or rally.export_start_sec is None or rally.export_end_sec is None:
+        return None
+    start = round(rally.export_start_sec * report.fps)
+    for span in rally.kept_spans:
+        if frame in span:
+            return start + frame - span.start_frame
+        start += len(span)
+    if rally.kept_spans:
+        return None
+    end = round(rally.export_end_sec * report.fps)
+    if end - start != rally.end_frame - rally.start_frame:
+        return None
+    return start + frame - rally.start_frame
+
+
+def metric_table(report, timeline_report=None):
+    rallies = {r.rally_id: r for r in timeline_report.rallies} if timeline_report else {}
     rows = []
     for n, metric in enumerate(report.metrics, 1):
         row = {"拍次": str(n), "类型": LABELS.get(metric.label, metric.label)}
@@ -91,7 +159,11 @@ def metric_table(report):
             stroke = report.strokes[n-1]
             row["腕峰帧 → 击球帧"] = f"{stroke.raw_impact_frame} → {stroke.impact_frame}"
             row["校核"] = "球路触拍" if stroke.impact_source == "ball_contact" else "腕速峰值"
-            row["击球时刻 s"] = f"{report.strokes[n-1].impact_frame/report.fps:.2f}"
+            row["击球时刻 s"] = f"{stroke.impact_frame/report.fps:.2f}"
+            if timeline_report and timeline_report.clip_summary:
+                frame = export_frame(timeline_report, stroke.impact_frame, rallies.get(stroke.rally_id))
+                row.update({"机位": str(stroke.scene_id or "—"), "回合": str(stroke.rally_id or "—"),
+                            "导出击球 s": _seconds(None if frame is None else frame / report.fps)})
         for key, label in COLUMNS.items():
             value = getattr(metric, key)
             row[label] = "—" if value is None else f"{value:.3f}"
@@ -119,14 +191,21 @@ def _summary(report):
 
 def overview(report):
     info = report.metadata
-    lines = []
+    lines = clip_overview(report.clip_summary)
+    if report.stage_timings:
+        timings = " · ".join(f"{stage} {seconds:.2f} 秒" for stage, seconds in report.stage_timings.items())
+        lines.append(f"阶段耗时 · {timings}")
+    ambiguous = [str(scene.scene_id) for scene in report.scenes if scene.identity_ambiguous]
+    if ambiguous:
+        lines.append(f"球员身份待确认 · 机位 {'、'.join(ambiguous)}")
+    lines.extend(report.warnings)
     if "compute_mode" in info:
         lines.append(f"计算模式 {info['compute_mode']} · 姿态 {info['pose_device']} "
                      f"({info['backend']}) · 球追踪 {info['ball_device']}")
     if "pose_fps" in info:
-        lines.append(f"{info['gpu_name'] or 'CPU'} · Batch {info['batch_size']} · "
+        lines.append(f"{info.get('gpu_name') or 'CPU'} · Batch {info['batch_size']} · "
                      f"FP16 {'开' if info['fp16_active'] else '关'} · "
-                     f"流水线 {'开' if info['pipeline_active'] else '关'} · 球检测 {info['ball_backend']}")
+                     f"流水线 {'开' if info.get('pipeline_active') else '关'} · 球检测 {info['ball_backend']}")
         lines.append(f"姿态推理 {info['pose_fps']:.1f} FPS · 处理 {info['total_fps']:.1f} FPS "
                      f"· 耗时 {info['total_seconds']:.2f} 秒（含标注视频）")
     for key in ("pose_fallback", "ball_fallback"):
@@ -155,14 +234,16 @@ def overview(report):
     elif ball.speed_px_s is None:
         lines.append("未检出连续球路，击球时刻采用腕速峰值。")
     else:
-        lines.append(f"球路 {len(ball.points)} 帧 · 平均球速约 {ball.speed_px_s:.1f} px/s"
-                     f"（{ball.speed_m_s:.2f} m/s）· 旋转趋势 {ball.spin}")
+        speed = f"{ball.speed_px_s:.1f} px/s"
+        if ball.speed_m_s is not None:
+            speed += f"（{ball.speed_m_s:.2f} m/s）"
+        lines.append(f"球路 {len(ball.points)} 帧 · 平均球速约 {speed} · 旋转趋势 {ball.spin}")
         lines.append(ball.spin_reason)
         heights = [event["height_cm"] for event in ball.crossings]
         if heights:
             lines.append(f"过网 {len(heights)} 次 · 球心相对网顶平均高度约 {sum(heights)/len(heights):.1f} cm")
         lines.append(f"弹台 {len(ball.bounces)} 次 · 触拍校核 {len(ball.contacts)} 次")
-        if ball.calibration["estimated"]:
+        if ball.calibration.get("estimated"):
             source = {"edge": "画面横边", "auto": "台网自动识别",
                       "manual": "部分手动标定"}.get(ball.calibration["source"], "画面比例")
             lines.append(f"参考线含{source}估值，速度与高度仅供参考，建议用侧视视频手动标定。")
@@ -191,25 +272,53 @@ def _sections(report):
         yield "分析结果", report, "metrics.png"
 
 
+def _markdown_table(rows):
+    if not rows:
+        return []
+
+    def row_line(values):
+        return "| " + " | ".join(escape(v).replace("|", r"\|").replace("\n", " ") for v in values) + " |"
+
+    names = list(rows[0])
+    return [row_line(names), row_line(["---"] * len(names)),
+            *(row_line(row.get(key, "—") for key in names) for row in rows)]
+
+
+def _html_table(rows):
+    if not rows:
+        return ""
+    names = list(rows[0])
+    header = "".join(f"<th>{escape(key)}</th>" for key in names)
+    body = ["<tr>" + "".join(f'<td>{escape(row.get(key, "—"))}</td>' for key in names) + "</tr>"
+            for row in rows]
+    return f'<div><table><thead><tr>{header}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
+
+
+def _timeline_tables(report):
+    if report.scenes:
+        yield "机位", scene_table(report.scenes, report.rallies)
+    if report.rallies:
+        yield "回合与导出时间", rally_table(report.rallies)
+
+
 def _markdown(report):
     lines = ["# MTT 乒乓球动作分析", "", f"输入视频　{escape(report.input_video)}", ""]
     lines.extend(f"- {escape(s)}" for s in overview(report))
     if "annotated_video" in report.output_files:
         lines.extend(["", "[查看标注视频](annotated.mp4)"])
+    for title, rows in _timeline_tables(report):
+        lines.extend(["", f"## {title}", "", *_markdown_table(rows)])
     for title, player, chart in _sections(report):
         lines.extend(["", f"## {title}", ""])
         for s in _summary(player):
             lines.extend("- " + escape(line) for line in s.splitlines())
-        lines.extend(_player_markdown(player, chart))
+        lines.extend(_player_markdown(player, chart, report))
     return "\n".join(lines) + "\n"
 
 
-def _player_markdown(report, chart):
+def _player_markdown(report, chart, timeline_report):
     lines = ["", "### 逐拍指标", "", f"![动作指标]({chart})", ""]
-    rows = metric_table(report)
-    if rows:
-        lines.extend(["| " + " | ".join(rows[0]) + " |", "| --- " * len(rows[0]) + "|"])
-        lines.extend("| " + " | ".join(row.values()) + " |" for row in rows)
+    lines.extend(_markdown_table(metric_table(report, timeline_report)))
     lines.extend(["", "### 模板对比与改进建议", ""])
     for i, result in enumerate(report.comparisons or ([report.comparison] if report.comparison else []), 1):
         lines.extend([f"#### 第 {i} 拍", ""])
@@ -218,25 +327,21 @@ def _player_markdown(report, chart):
     return lines
 
 
-def _player_html(report, chart_name):
-    rows = metric_table(report)
-    table = ""
-    if rows:
-        table = "<tr>" + "".join(f"<th>{escape(k)}</th>" for k in rows[0]) + "</tr>"
-        for row in rows:
-            table += "<tr>" + "".join(f"<td>{escape(v)}</td>" for v in row.values()) + "</tr>"
+def _player_html(report, chart_name, timeline_report):
+    table = _html_table(metric_table(report, timeline_report))
     details = []
     for i, result in enumerate(report.comparisons or ([report.comparison] if report.comparison else []), 1):
         items = "".join(f"<li>{escape(s)}</li>" for s in comparison_details(result))
         details.append(f"<article><h3>第 {i} 拍</h3><ul>{items}</ul></article>")
     summary = "".join(f"<p>{escape(s)}</p>" for s in _summary(report))
     return (summary + f'<h3>逐拍指标</h3><img src="{escape(chart_name)}" alt="动作指标">'
-            f'<div><table>{table}</table></div><h3>模板对比与改进建议</h3>{"".join(details)}')
+            f'{table}<h3>模板对比与改进建议</h3>{"".join(details)}')
 
 
 def _html(report):
     summary = "".join(f"<p>{escape(line)}</p>" for line in overview(report))
-    sections = "".join(f"<h2>{title}</h2>{_player_html(player, chart)}"
+    tables = "".join(f"<h2>{title}</h2>{_html_table(rows)}" for title, rows in _timeline_tables(report))
+    sections = "".join(f"<h2>{title}</h2>{_player_html(player, chart, report)}"
                        for title, player, chart in _sections(report))
     video = '<a href="annotated.mp4">打开标注视频</a>' if "annotated_video" in report.output_files else ""
     return f"""<!doctype html>
@@ -250,7 +355,7 @@ table{{border-collapse:collapse;white-space:nowrap}}th,td{{padding:8px 12px;text
 th,article{{background:#eff7f6}}td{{border-bottom:1px solid #dde8eb}}div{{overflow:auto}}
 article{{padding:4px 20px;margin:16px 0}}img{{max-width:100%}}li{{margin:6px 0}}
 </style></head><body><h1>MTT 乒乓球动作分析</h1>
-<p>{escape(report.input_video)}　{video}</p>{summary}
+<p>{escape(report.input_video)}　{video}</p>{summary}{tables}
 {sections}
 </body></html>"""
 
@@ -330,6 +435,8 @@ def export_report(report: AnalysisReport, out_dir: str | Path) -> dict[str, Path
     }
     report.output_files.update({key: str(value) for key, value in files.items()})
     data = _json_value(report)
+    if "kept_ratio" in report.clip_summary:
+        data["clip_summary"]["skipped_ratio"] = 1 - report.clip_summary["kept_ratio"]
     if report.ball is not None:
         data["ball"]["diagnostics"]["detection_rate"] = report.ball.diagnostics.detection_rate
     json_path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")

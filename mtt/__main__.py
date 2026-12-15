@@ -6,9 +6,62 @@ from pathlib import Path
 import cv2
 
 from .pipeline import analyze_video, demo
-from .models import ComputeConfig
+from .models import ClipConfig, ComputeConfig
 from .ball import TableConfig, ball_backend_names
-from .reporting import overview
+from .reporting import clip_overview, overview, rally_table, scene_table
+
+
+def _clip_arguments(command, skip_mode):
+    command.add_argument("--start", help="原片起点，秒或 MM:SS")
+    command.add_argument("--end", help="原片终点（不包含），秒或 MM:SS")
+    command.add_argument("--preview-time", help="原片预览时刻，秒或 MM:SS")
+    command.add_argument("--skip-mode", choices=("off", "smart", "fast"), default=skip_mode)
+    command.add_argument("--auto-skip", action=argparse.BooleanOptionalAction,
+                         help="开启自动跳过（off 时改用 smart），或强制关闭")
+    command.add_argument("--export-mode", choices=("compact", "full"), default="compact")
+    command.add_argument("--scene-mode", choices=("all_valid", "primary_only"), default="all_valid")
+    command.add_argument("--detect-scenes", action=argparse.BooleanOptionalAction, default=True)
+    command.add_argument("--preset", choices=("doubles_training", "match", "solo_multiball"),
+                         default="doubles_training")
+    command.add_argument("--rallies", help="只选择这些回合编号，用逗号分隔")
+
+
+def _clip_config(args):
+    times = {}
+    for key, value in (("start_sec", args.start), ("end_sec", args.end),
+                       ("preview_sec", args.preview_time)):
+        if value is not None:
+            from .rally import parse_timecode
+
+            times[key] = parse_timecode(value)
+    skip_mode = args.skip_mode
+    if args.auto_skip is False:
+        skip_mode = "off"
+    elif args.auto_skip and skip_mode == "off":
+        skip_mode = "smart"
+    return ClipConfig(**times, skip_mode=skip_mode, export_mode=args.export_mode,
+                      scene_mode=args.scene_mode, preset=args.preset, detect_scene_cuts=args.detect_scenes,
+                      selected_rallies=tuple(map(int, args.rallies.split(","))) if args.rallies is not None else None)
+
+
+def _print_scan(result, config):
+    span = config.frame_span(result.video)
+    print(f"{result.video.width} × {result.video.height} · {result.video.fps:.2f} FPS")
+    summary = dict(start_sec=span.start_frame / result.video.fps, end_sec=span.end_frame / result.video.fps,
+                   kept_ratio=result.kept_ratio, skipped_idle_sec=result.skipped_idle_sec,
+                   skip_mode=config.skip_mode, export_mode=config.export_mode,
+                   scene_mode=config.scene_mode, preset=config.preset)
+    for line in clip_overview(summary):
+        print(line)
+    print(f"推荐预览：原片第 {result.recommended_preview_frame} 帧（{result.recommended_preview_sec:.3f} 秒）")
+    for warning in result.warnings:
+        print(warning)
+    for title, rows in (("机位", scene_table(result.scenes, result.rallies)), ("回合", rally_table(result.rallies))):
+        if rows:
+            print(title)
+            print(" | ".join(rows[0]))
+            for row in rows:
+                print(" | ".join(row.values()))
 
 
 def main(argv=None):
@@ -16,8 +69,12 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     example = commands.add_parser("demo", help="运行合成演示")
     example.add_argument("--out", type=Path, default=Path("out_demo"))
+    scan = commands.add_parser("scan", help="扫描时间范围内的机位与回合")
+    scan.add_argument("video", type=Path)
+    _clip_arguments(scan, "smart")
     analyze = commands.add_parser("analyze", help="分析本地视频")
     analyze.add_argument("video", type=Path)
+    _clip_arguments(analyze, "off")
     analyze.add_argument("--out", type=Path, default=Path("out"))
     analyze.add_argument("--compute-mode", choices=("cpu", "gpu", "api", "hybrid"), default="cpu")
     analyze.add_argument("--gpu-weights", help="本地姿态权重，默认优先 models/yolo11l-pose.pt")
@@ -27,7 +84,7 @@ def main(argv=None):
     analyze.add_argument("--ball-conf", type=float, default=ComputeConfig.ball_conf)
     analyze.add_argument("--ball-device", choices=("auto", "cpu", "gpu"), default="auto")
     analyze.add_argument("--max-players", type=int, default=ComputeConfig.max_players)
-    analyze.add_argument("--preview-ids", help="按首帧候选编号锁人，用逗号分隔")
+    analyze.add_argument("--preview-ids", help="按预览画面候选编号锁人，用逗号分隔")
     analyze.add_argument("--court-roi", type=float, nargs=4, metavar=("X1", "Y1", "X2", "Y2"),
                          help="台面左上、右下像素坐标")
     analyze.add_argument("--smooth-landmarks", action=argparse.BooleanOptionalAction, default=True)
@@ -55,6 +112,16 @@ def main(argv=None):
     refs.add_argument("--ref", type=Path, help="参考视频")
     refs.add_argument("--template", choices=("auto", "forehand", "backhand"), default="auto")
     args = parser.parse_args(argv)
+    if args.command == "scan":
+        from .rally import scan_video_segments
+
+        try:
+            clip = _clip_config(args)
+            _print_scan(scan_video_segments(args.video, clip_config=clip), clip)
+        except (OSError, ValueError, RuntimeError, cv2.error) as exc:
+            parser.exit(1, f"扫描失败：{exc}\n")
+        return 0
+
     options = dict(target_players=args.players, enable_reid=args.reid, track_ball=args.track_ball)
     try:
         if args.command == "demo":
@@ -74,7 +141,7 @@ def main(argv=None):
                                    api_key_env=args.api_key_env)
             table = TableConfig(args.net_x, args.net_top_y, args.table_y, args.table_length_px)
             report = analyze_video(args.video, args.out, args.ref, template=args.template,
-                                   compute_config=config, table=table, **options)
+                                   compute_config=config, table=table, clip_config=_clip_config(args), **options)
     except (OSError, ValueError, RuntimeError, cv2.error) as exc:
         parser.exit(1, f"分析失败：{exc}\n")
     print(f"共 {report.frame_count} 帧，检测到 {sum(len(p.strokes) for p in report.players)} 拍。")

@@ -1,26 +1,28 @@
 """训练视频、参考视频与离线演示共用的分析流程。"""
 
 import math
-from contextlib import ExitStack
-from dataclasses import replace
+from bisect import bisect_right
+from contextlib import contextmanager
+from dataclasses import fields, replace
 from pathlib import Path
 from statistics import mean
 from time import perf_counter
 
 from .comparison import dtw_compare, generate_suggestions, load_builtin_template
 from .metrics import compute_stroke_metrics
-from .models import AnalysisReport, ComparisonResult, Landmark, PoseFrame, PoseSequence
 from . import pose
-from .ball import TableConfig, create_detector, estimate_spin, track_ball as detect_ball
+from .ball import TableConfig, estimate_spin, track_ball as detect_ball
 from .court import detect_court
 from .coach_api import coach_player
-from .models import ComputeConfig, PlayerReport
+from .models import (AnalysisReport, BallDiagnostics, BallTrack, ClipConfig, ComparisonResult,
+                     ComputeConfig, FrameSpan, Landmark, PlayerReport, PoseFrame, PoseSequence,
+                     RallySegment, SceneSegment, TimelineMap, VideoScanResult, skipped_idle_seconds)
 from .pose import refine_sequences, scheduled_analysis
 from .smoothing import smooth_sequence
-from .tracker import PlayerTracker, parse_players, stable_sequences
+from .tracker import PlayerTracker, TrackingIdentities, parse_players, preview_players, stable_sequences
 from .reporting import build_analysis_report, export_report
 from .segmentation import SegmentationConfig, refine_impacts, segment_strokes
-from .video import make_synthetic_video, read_video, write_annotated_video
+from .video import make_synthetic_video, probe_video, read_video, write_annotated_video
 
 
 def _compare(stroke, metric, references, template):
@@ -101,14 +103,15 @@ def _player_report(number, sequence, strokes, metrics, references, template):
 
 
 def _finish(path, out_dir, sequences, info, config, target_players, ball, started,
-            court, reference=None, ref_ball=None):
+            court, reference=None, ref_ball=None, *, measured=None, timeline=None,
+            clip_summary=None, scenes=(), rallies=(), stage_timings=None, warnings=()):
     requested = parse_players(target_players)
     if requested and set(requested) - sequences.keys():
         raise ValueError(f"未检测到指定球员，可用编号为 {sorted(k for k in sequences if k)}")
     selected = {k: sequences[k] for k in requested} if requested else sequences
     first = next(iter(selected.values()))
     info.update(compute_mode=config.mode, target_players=target_players)
-    strokes, metrics = _measure(selected, ball)
+    strokes, metrics = measured if measured is not None else _measure(selected, ball)
     ref_metrics = {}
     if reference:
         _, ref_metrics = _measure(reference, ref_ball)
@@ -134,76 +137,296 @@ def _finish(path, out_dir, sequences, info, config, target_players, ball, starte
     report.players = players if main.player_id else []
     report.ball = ball
     report.court = court
+    if timeline is not None:
+        report.clip_summary = clip_summary
+        report.scenes = scenes
+        report.rallies = rallies
+        report.warnings = warnings
+        report.stage_timings = stage_timings
     output = Path(out_dir)
-    annotated = write_annotated_video(path, output / "annotated.mp4", first, main.strokes,
-                                      sequences=selected, strokes_by_player=strokes, ball=ball,
-                                      court=court, locked_players=info.get("locked_players", ()),
-                                      use_pipeline=config.use_pipeline)
-    report.output_files["annotated_video"] = str(annotated)
+    export_start = perf_counter()
+    if timeline is None or timeline.frame_count or clip_summary["export_mode"] == "full":
+        scope = (dict(timeline=timeline, export_mode=clip_summary["export_mode"], scenes=scenes,
+                      rallies=rallies) if timeline is not None else {})
+        annotated = write_annotated_video(path, output / "annotated.mp4", first, main.strokes,
+                                          sequences=selected, strokes_by_player=strokes, ball=ball,
+                                          court=court, locked_players=info.get("locked_players", ()),
+                                          use_pipeline=config.use_pipeline, **scope)
+        report.output_files["annotated_video"] = str(annotated)
     elapsed = perf_counter() - started
     report.metadata.update(total_seconds=elapsed, total_fps=report.frame_count/elapsed)
+    if stage_timings is not None:
+        stage_timings.update(export=perf_counter() - export_start, total=elapsed)
     export_report(report, output)
     return report
 
 
-def _ball_pass(path, sequences, court, table, config, info, factory):
+def _ball_pass(path, sequences, court, table, config, info, factory, span, session, fallback):
     if (config.mode in ("gpu", "hybrid") and config.ball_device != "cpu"
             and "gpu_status" not in info and config.ball_backend != "motion_cpu"):
-        info["gpu_status"] = pose.gpu_status()
+        info["gpu_status"] = session.status()
     first = next(iter(sequences.values()))
 
     def run(settings, create):
-        with ExitStack() as stack:
-            detector = create_detector(settings, info, create)
-            if hasattr(detector, "close"):
-                stack.callback(detector.close)
-            if info["ball_device"] == "gpu":
-                if settings.ball_device == "cpu" or settings.mode in ("cpu", "api"):
-                    raise ValueError("所选 CPU 模式不支持 GPU 球检测器")
-                info["gpu_name"] = info.get("gpu_status", {}).get("gpu_name")
-            elif settings.ball_device == "gpu":
-                raise RuntimeError("GPU 球检测需要本地球权重或 GPU 检测器")
-            return detect_ball(path, first, table, detector, court=court, players=sequences,
-                               config=settings, info=info)
+        detector = session.ball_detector(settings, info, create)
+        if info["ball_device"] == "gpu":
+            if settings.ball_device == "cpu" or settings.mode in ("cpu", "api"):
+                raise ValueError("所选 CPU 模式不支持 GPU 球检测器")
+            info["gpu_name"] = info.get("gpu_status", {}).get("gpu_name")
+        elif settings.ball_device == "gpu":
+            raise RuntimeError("GPU 球检测需要本地球权重或 GPU 检测器")
+        return detect_ball(path, first, table, detector, court=court, players=sequences,
+                           config=settings, info=info, frame_span=span)
 
-    try:
-        return run(config, factory)
-    except Exception as exc:
-        auto = config.ball_backend == config.ball_device == "auto" and factory is None
-        if config.mode != "hybrid" and not (config.mode == "gpu" and auto):
-            raise
-        if info["ball_backend"] == "motion_cpu":
-            raise
-        info["ball_fallback"] = f"球检测器不可用，回退 CPU：{exc}"
-        if info["pose_device"] == "cpu":
-            info["gpu_name"] = None
+    if not fallback:
+        try:
+            return run(config, factory)
+        except Exception as exc:
+            auto = config.ball_backend == config.ball_device == "auto" and factory is None
+            if config.mode != "hybrid" and not (config.mode == "gpu" and auto):
+                raise
+            if info["ball_backend"] == "motion_cpu":
+                raise
+            fallback.append(f"球检测器不可用，回退 CPU：{exc}")
+    info["ball_fallback"] = fallback[0]
+    if info["pose_device"] == "cpu":
+        info["gpu_name"] = None
     return run(replace(config, ball_device="cpu", ball_backend="motion_cpu"), None)
 
 
-def _analyze_clip(path, config, backend, info, *, enable_reid, track_ball, table,
-                  ball_detector_factory, **options):
+@contextmanager
+def _timed(timings, name):
     start = perf_counter()
-    court = detect_court(path, table=table, court_roi=config.court_roi)
-    sequences, _ = scheduled_analysis(path, config, backend, info, court=court,
-                                      enable_reid=enable_reid, **options)
-    if set(config.preview_ids) - sequences.keys():
+    try:
+        yield
+    finally:
+        timings[name] = timings.get(name, 0.) + perf_counter() - start
+
+
+def _analyze_clip(path, config, backend, info, court, *, enable_reid, track_ball, table,
+                  ball_detector_factory, session, span, context, timings, fallback, **options):
+    start = perf_counter()
+    with _timed(timings, "pose"):
+        sequences, _ = scheduled_analysis(path, config, backend, info, court=court,
+                                          enable_reid=enable_reid, frame_span=span, session=session,
+                                          tracking_context=context, **options)
+    if (not context or context["identities"].anchor is None) and set(config.preview_ids) - sequences.keys():
         raise ValueError("首帧未检测到所选编号，请重新预览并选择球员")
     if config.refine_pose:
-        sequences = refine_sequences(path, sequences)
+        with _timed(timings, "refine"):
+            sequences = refine_sequences(path, sequences, frame_span=span)
     if config.smooth_landmarks:
-        sequences = {k: smooth_sequence(s, beta=4 / _pose_scale(s)**2) for k, s in sequences.items()}
-    info.update(smooth_landmarks=config.smooth_landmarks, refine_pose=config.refine_pose,
-                preview_ids=config.preview_ids, max_players=config.max_players)
+        with _timed(timings, "smooth"):
+            sequences = {k: smooth_sequence(s, beta=4 / _pose_scale(s)**2) for k, s in sequences.items()}
     ball = None
     if track_ball:
-        ball = _ball_pass(path, sequences, court, table, config, info, ball_detector_factory)
+        with _timed(timings, "ball"):
+            ball = _ball_pass(path, sequences, court, table, config, info, ball_detector_factory,
+                              span, session, fallback)
     info["analysis_seconds"] = perf_counter() - start
-    return sequences, ball, court
+    return sequences, ball
+
+
+def _scan(path, video, clip, span, cached):
+    if (cached is not None and cached.video == video and cached.scenes and cached.rallies
+            and (not cached.video_path or Path(cached.video_path).resolve() == Path(path).resolve())
+            and all(items[0].start_frame <= span.start_frame and items[-1].end_frame >= span.end_frame
+                    for items in (cached.scenes, cached.rallies))):
+        return cached
+    automatic = clip.selected_rallies is None and clip.scene_mode == "all_valid"
+    short = len(span) / video.fps < clip.min_rally_sec
+    direct = automatic and (clip.skip_mode == "off" or short)
+    if direct and not short and clip.detect_scene_cuts:
+        from .scene import possible_scene_change
+        direct = not possible_scene_change(path, span)
+    if direct:
+        start, end = span.start_frame, span.end_frame
+        seconds = start / video.fps, end / video.fps
+        scene = SceneSegment(1, start, end, *seconds, representative_frame=start, is_primary=True)
+        rally = RallySegment(1, 1, start, end, *seconds)
+        return VideoScanResult(video, [scene], [rally])
+    from .rally import scan_video_segments
+    base = replace(clip, selected_rallies=None, force_keep_spans=None, scene_mode="all_valid")
+    return scan_video_segments(path, clip_config=base)
+
+
+def _clip_plan(scan, clip, bounds):
+    fps = scan.video.fps
+
+    def bounded(item, **changes):
+        start = max(item.start_frame, bounds.start_frame)
+        end = min(item.end_frame, bounds.end_frame)
+        if start < end:
+            return replace(item, start_frame=start, end_frame=end, start_sec=start / fps,
+                           end_sec=end / fps, **changes)
+
+    scenes = [scene for item in scan.scenes
+              if (scene := bounded(item, stats=dict(item.stats), identity_ambiguous=False)) is not None]
+    rallies = [rally for item in scan.rallies
+               if (rally := bounded(item, export_start_sec=None, export_end_sec=None)) is not None]
+    by_scene = {scene.scene_id: scene for scene in scenes}
+    selected = clip.selected_rallies
+    if selected is not None and set(selected) - {r.rally_id for r in rallies}:
+        raise ValueError("指定的回合编号不在所选时间范围内")
+    segments = []
+    for rally in rallies:
+        scene = by_scene[rally.scene_id]
+        keep = (clip.skip_mode == "off" or rally.selected) if selected is None else rally.rally_id in selected
+        auto_selected = rally.selected
+        forced = clip.force_keep_spans or ()
+        if keep and clip.skip_mode != "off" and selected is None and rally.kept_spans:
+            forced = (*forced, *rally.kept_spans)
+            keep_whole = False
+        else:
+            keep_whole = keep
+        if clip.scene_mode == "primary_only" and not scene.is_primary:
+            ranges = []
+            rally.reason = "仅保留主机位"
+        elif keep_whole:
+            ranges = [(rally.start_frame, rally.end_frame)]
+        else:
+            ranges = sorted((max(rally.start_frame, span.start_frame), min(rally.end_frame, span.end_frame))
+                            for span in forced
+                            if span.start_frame < rally.end_frame and span.end_frame > rally.start_frame)
+        merged = []
+        for start, end in ranges:
+            if merged and start <= merged[-1][1]:
+                merged[-1] = merged[-1][0], max(end, merged[-1][1])
+            else:
+                merged.append((start, end))
+        rally.selected = bool(merged)
+        if rally.selected and not keep:
+            rally.reason = "强制保留"
+        elif selected is not None and rally.selected != auto_selected and rally.reason != "仅保留主机位":
+            rally.reason = "手动恢复" if rally.selected else "手动取消"
+        spans = [FrameSpan(start, end) for start, end in merged]
+        rally.kept_spans = spans
+        segments.extend((span, rally, scene) for span in spans)
+    timeline = TimelineMap([span for span, _, _ in segments], fps)
+    for index, (_, rally, _) in enumerate(segments):
+        if rally.export_start_sec is None:
+            rally.export_start_sec = timeline.offsets[index] / fps
+        rally.export_end_sec = timeline.offsets[index + 1] / fps
+    if clip.export_mode == "full":
+        for rally in rallies:
+            rally.export_start_sec, rally.export_end_sec = rally.start_sec, rally.end_sec
+    if clip.skip_mode == "off" and selected is None:
+        continuous = []
+        for span, rally, scene in segments:
+            if continuous and continuous[-1][2] is scene and continuous[-1][0].end_frame == span.start_frame:
+                previous, first_rally, _ = continuous.pop()
+                continuous.append((FrameSpan(previous.start_frame, span.end_frame), first_rally, scene))
+            else:
+                continuous.append((span, rally, scene))
+        segments = continuous
+        timeline = TimelineMap([span for span, _, _ in segments], fps)
+    return scenes, rallies, segments, timeline
+
+
+def _is_realtime(scene):
+    return scene.kind == "playing"
+
+
+def _merge_ball(results):
+    if not results:
+        return None
+    calibration = next((ball.calibration for _, ball, realtime in results
+                        if realtime and ball.speed_m_s is not None), results[0][1].calibration)
+    summary = BallTrack(calibration=dict(calibration))
+    speeds_px, speeds_m, spins = [], [], []
+    for span, ball, realtime in results:
+        offset = span.start_frame
+        summary.points.extend(replace(p, frame_index=p.frame_index + offset,
+                                      speed_px_s=p.speed_px_s if realtime else None) for p in ball.points)
+        summary.crossings.extend(dict(event, frame=event["frame"] + offset) for event in ball.crossings)
+        summary.bounces.extend(i + offset for i in ball.bounces)
+        summary.turns.extend(i + offset for i in ball.turns)
+        summary.contacts.update({i + offset: number for i, number in ball.contacts.items()})
+        for field in fields(BallDiagnostics):
+            name = field.name
+            setattr(summary.diagnostics, name, getattr(summary.diagnostics, name) + getattr(ball.diagnostics, name))
+        if realtime:
+            weight = max(1, sum(p.speed_px_s is not None for p in ball.points))
+            for entries, speed in ((speeds_px, ball.speed_px_s), (speeds_m, ball.speed_m_s)):
+                if speed is not None:
+                    entries.append((speed, weight))
+            if ball.spin != "unknown":
+                spins.append((ball.spin, ball.spin_reason))
+    if speeds_px and speeds_m:
+        summary.speed_px_s = sum(v * n for v, n in speeds_px) / sum(n for _, n in speeds_px)
+        summary.speed_m_s = sum(v * n for v, n in speeds_m) / sum(n for _, n in speeds_m)
+    if len({spin for spin, _ in spins}) == 1:
+        summary.spin, summary.spin_reason = spins[0]
+    elif spins:
+        summary.spin_reason = "各分析段的旋转趋势不同"
+    elif len(results) == 1 and results[0][2]:
+        summary.spin_reason = results[0][1].spin_reason
+    return summary
+
+
+def _combine_segments(video, segments, results, scenes, rallies):
+    sequences, strokes, metrics = {}, {}, {}
+    numbers = sorted({key for sequences, _, _, _ in results.values() for key in sequences if key}) or [0]
+    for number in numbers:
+        sequences[number] = PoseSequence([], video.fps, video.width, video.height)
+        strokes[number], metrics[number] = [], []
+    ball_results = []
+    scene_balls = {scene.scene_id: [] for scene in scenes}
+    rally_starts = [rally.start_frame for rally in rallies]
+    scene_ids = {scene.scene_id: scene for scene in scenes}
+    for rally in rallies:
+        if rally.selected:
+            scene_ids[rally.scene_id].stats["rally_ids"].append(rally.rally_id)
+    for index, (span, _, scene) in enumerate(segments):
+        players, ball, local_strokes, local_metrics = results[index]
+        offset = span.start_frame
+        scene.stats["frame_count"] += len(span)
+        realtime = _is_realtime(scene)
+        if ball is not None:
+            entry = span, ball, realtime
+            ball_results.append(entry)
+            scene_balls[scene.scene_id].append(entry)
+        for number, sequence in sequences.items():
+            local = players.get(number)
+            if local is None:
+                sequence.frames.extend(PoseFrame(i, i / video.fps, [], video.width, video.height)
+                                       for i in range(span.start_frame, span.end_frame))
+                continue
+            if len(local.frames) != len(span):
+                raise RuntimeError("片段帧数与姿态序列不一致")
+            sequence.frames.extend(replace(frame, frame_index=i, timestamp=i / video.fps)
+                                   for i, frame in enumerate(local.frames, offset))
+            if not number:
+                continue
+            counts = scene.stats["players"].setdefault(number, {"pose_frames": 0, "stroke_count": 0})
+            counts["pose_frames"] += sum(bool(frame.landmarks) for frame in local.frames)
+            counts["stroke_count"] += len(local_strokes.get(number, ()))
+            for stroke, metric in zip(local_strokes.get(number, ()), local_metrics.get(number, ())):
+                impact = stroke.impact_frame + offset
+                rally_index = bisect_right(rally_starts, impact) - 1
+                strokes[number].append(replace(
+                    stroke, start_frame=stroke.start_frame + offset, end_frame=stroke.end_frame + offset,
+                    impact_frame=impact, raw_impact_frame=stroke.raw_impact_frame + offset,
+                    phases={name: (a + offset, b + offset) for name, (a, b) in stroke.phases.items()},
+                    scene_id=scene.scene_id, rally_id=rallies[rally_index].rally_id))
+                if not realtime:
+                    metric.wrist_peak_speed = None
+                    metric.feature_series = {k: v for k, v in metric.feature_series.items() if k != "wrist_speed"}
+                metrics[number].append(replace(metric, stroke_index=len(metrics[number])))
+    for scene in scenes:
+        scene.stats["stroke_count"] = sum(p["stroke_count"] for p in scene.stats["players"].values())
+        ball = _merge_ball(scene_balls[scene.scene_id])
+        if ball is not None:
+            scene.stats.update(speed_px_s=ball.speed_px_s, speed_m_s=ball.speed_m_s, spin=ball.spin,
+                               ball_detected_frames=ball.diagnostics.detected_frames,
+                               calibration=ball.calibration)
+    return sequences, _merge_ball(ball_results), (strokes, metrics)
 
 
 def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe",
                   template="auto", *, compute_config=None, target_players="all",
                   enable_reid=False, track_ball=True, table=None, ball_detector_factory=None,
+                  clip_config=None, scan_result=None, preview_anchor=None,
                   **pose_options) -> AnalysisReport:
     if template not in ("auto", "forehand", "backhand"):
         raise ValueError("模板仅支持 auto、forehand 或 backhand")
@@ -212,22 +435,136 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
     target = (Path(out_dir) / "annotated.mp4").resolve()
     if any(target == Path(p).resolve() for p in (video_path, reference_video) if p is not None):
         raise ValueError("请换一个输出目录，以免覆盖原视频")
-    parse_players(target_players)
+    requested = parse_players(target_players)
     config = compute_config or ComputeConfig()
-    info = {"template": template, "enable_reid": enable_reid}
+    legacy_selection = clip_config is None and scan_result is None and preview_anchor is None
+    clip = clip_config or ClipConfig(skip_mode="smart" if scan_result is not None else "off")
+    info = dict(template=template, enable_reid=enable_reid, smooth_landmarks=config.smooth_landmarks,
+                refine_pose=config.refine_pose, preview_ids=config.preview_ids, max_players=config.max_players,
+                pose_device="off", backend=backend, ball_device="off", ball_backend="off",
+                gpu_name=None, pipeline_active=config.use_pipeline)
     started = perf_counter()
-    options = dict(enable_reid=enable_reid, track_ball=track_ball, table=table,
-                   ball_detector_factory=ball_detector_factory, **pose_options)
-    sequences, ball, court = _analyze_clip(video_path, config, backend, info, **options)
+    timings = dict.fromkeys(("scan", "court", "preview", "pose", "refine", "smooth", "ball", "metrics"), 0.)
+    with _timed(timings, "scan"):
+        video = probe_video(video_path)
+        bounds = clip.frame_span(video)
+        scan = _scan(video_path, video, clip, bounds, scan_result)
+        scenes, rallies, segments, timeline = _clip_plan(scan, clip, bounds)
+    warnings = list(scan.warnings)
+    if not segments:
+        warnings.append("所选范围内没有保留的回合")
+    fps = video.fps
+    primary = next((s for s in scenes if s.is_primary), scenes[0] if scenes else None)
+    anchor_scene = None
+    anchor_frame = (preview_anchor.frame_index if preview_anchor is not None
+                    else int(clip.preview_sec * fps + 1e-9) if clip.preview_sec is not None else None)
+    if anchor_frame is not None:
+        anchor_scene = next((s for s in scenes if s.start_frame <= anchor_frame < s.end_frame), None)
+        if anchor_scene is None:
+            raise ValueError("预览锚点不在所选时间范围内")
+        if preview_anchor is not None and preview_anchor.scene_id != anchor_scene.scene_id:
+            raise ValueError("预览锚点所在机位已变化，请重新预览")
+    calibration_scene = anchor_scene or primary
+    active_scenes = {scene.scene_id for _, _, scene in segments}
+    for scene in scenes:
+        scene.stats.update(frame_count=0, players={}, rally_ids=[], realtime_speed=_is_realtime(scene))
+        if scene.scene_id not in active_scenes and scene is not anchor_scene:
+            continue
+        manual_roi = config.court_roi if scene is calibration_scene else None
+        scene_table = table if scene is calibration_scene else None
+        scope = {} if legacy_selection and len(scenes) == 1 else dict(
+            frame_span=FrameSpan(scene.start_frame, scene.end_frame),
+            anchor_frame=(anchor_frame if scene is anchor_scene else
+                          min(scene.end_frame - 1, max(scene.start_frame, scene.representative_frame))))
+        with _timed(timings, "court"):
+            calibrated = detect_court(video_path, table=scene_table, court_roi=manual_roi, **scope)
+            prior = preview_anchor.court if scene is anchor_scene and preview_anchor is not None else scene.court
+            scene.court = (prior if prior is not None and calibrated.source == "fallback"
+                           and prior.confidence > calibrated.confidence else calibrated)
+            scene.has_table = scene.court.source != "fallback" and scene.court.table_bbox is not None
+            scene.table_confidence = scene.court.confidence
+
+    fallback, results, segment_info = [], {}, {}
     reference = ref_ball = None
-    if reference_video is not None:
-        info.update(reference_video=str(reference_video), reference_compute={})
-        ref_config = replace(config, preview_ids=(), court_roi=None)
-        reference, ref_ball, ref_court = _analyze_clip(reference_video, ref_config, backend,
-                                                      info["reference_compute"], **options)
-        info["reference_compute"]["court"] = ref_court
+    with pose.InferenceSession() as session:
+        if anchor_scene is not None and preview_anchor is None:
+            preview_options = {k: v for k, v in pose_options.items() if k != "face_hook"}
+            with _timed(timings, "preview"):
+                preview_anchor = preview_players(
+                    video_path, anchor_frame, scene_id=anchor_scene.scene_id,
+                    frame_span=FrameSpan(anchor_scene.start_frame, anchor_scene.end_frame),
+                    config=config, table=table, backend=backend, court=anchor_scene.court,
+                    session=session, **preview_options)
+        if preview_anchor is not None and set(config.preview_ids) - set(preview_anchor.ids):
+            raise ValueError("锚点没有所选球员编号，请重新预览并选择球员")
+        tracking_anchor = preview_anchor if preview_anchor is not None and preview_anchor.ids else None
+        identities = (TrackingIdentities(tracking_anchor, config.preview_ids)
+                      if tracking_anchor is not None or len(segments) > 1 else None)
+        order = list(range(len(segments)))
+        if tracking_anchor is not None:
+            order.sort(key=lambda i: (segments[i][2] is not anchor_scene,
+                                      max(0, segments[i][0].start_frame - anchor_frame,
+                                          anchor_frame - segments[i][0].end_frame + 1)))
+        elif not config.preview_ids:
+            order.sort(key=lambda i: not _is_realtime(segments[i][2]))
+        options = dict(enable_reid=enable_reid, track_ball=track_ball, session=session,
+                       ball_detector_factory=ball_detector_factory, timings=timings, fallback=fallback, **pose_options)
+        for ordinal, index in enumerate(order):
+            span, _, scene = segments[index]
+            segment_config = config if ordinal == 0 and preview_anchor is None else replace(config, preview_ids=())
+            context = (dict(identities=identities, scene_id=scene.scene_id, frame_offset=span.start_frame)
+                       if identities is not None else None)
+            current = segment_info[index] = {}
+            decode_span = None if span.start_frame == 0 and span.end_frame == video.frame_count else span
+            players, ball = _analyze_clip(video_path, segment_config, backend, current, scene.court,
+                                          table=table if scene is calibration_scene else None,
+                                          span=decode_span, context=context, **options)
+            if current.get("identity_ambiguous"):
+                scene.identity_ambiguous = True
+            measured_players = players
+            if legacy_selection and requested and set(requested) <= players.keys():
+                measured_players = {key: players[key] for key in requested}
+            with _timed(timings, "metrics"):
+                strokes, metrics = _measure(measured_players, ball)
+            results[index] = players, ball, strokes, metrics
+        if reference_video is not None:
+            ref_info = {}
+            info.update(reference_video=str(reference_video), reference_compute=ref_info)
+            ref_config = replace(config, preview_ids=(), court_roi=None)
+            with _timed(timings, "court"):
+                ref_court = detect_court(reference_video, table=table)
+            reference, ref_ball = _analyze_clip(reference_video, ref_config, backend, ref_info, ref_court,
+                                                table=table, span=None, context=None, **options)
+            ref_info["court"] = ref_court
+
+    for scene in scenes:
+        if scene.identity_ambiguous:
+            warnings.append(f"机位 {scene.scene_id} 的球员身份存在歧义，请核对编号")
+    with _timed(timings, "metrics"):
+        sequences, ball, measured = _combine_segments(video, segments, results, scenes, rallies)
+    for current in segment_info.values():
+        info.update({key: value for key, value in current.items() if key != "identity_ambiguous"})
+    info.update(locked_players=sorted({number for current in segment_info.values()
+                                      for number in current.get("locked_players", ())}),
+                analysis_seconds=sum(d.get("analysis_seconds", 0.) for d in segment_info.values()),
+                pose_seconds=sum(d.get("pose_seconds", 0.) for d in segment_info.values()),
+                batch_size=max((d.get("batch_size", 0) for d in segment_info.values()), default=0),
+                fp16_active=any(d.get("fp16_active", False) for d in segment_info.values()))
+    info["pose_fps"] = timeline.frame_count / info["pose_seconds"] if info["pose_seconds"] else 0.
+    if ball is not None:
+        info["ball_diagnostics"] = {field.name: getattr(ball.diagnostics, field.name)
+                                    for field in fields(BallDiagnostics)}
+        info["ball_diagnostics"]["detection_rate"] = ball.diagnostics.detection_rate
+    summary = dict(start_sec=bounds.start_frame / fps, end_sec=bounds.end_frame / fps,
+                   kept_ratio=timeline.frame_count / len(bounds),
+                   skipped_idle_sec=skipped_idle_seconds(rallies, fps),
+                   skip_mode=clip.skip_mode, export_mode=clip.export_mode, scene_mode=clip.scene_mode,
+                   preset=clip.preset)
+    court = (primary.court if primary is not None and primary.court is not None else
+             next((scene.court for scene in scenes if scene.court is not None), None))
     return _finish(video_path, out_dir, sequences, info, config, target_players, ball, started,
-                   court, reference, ref_ball)
+                   court, reference, ref_ball, measured=measured, timeline=timeline, clip_summary=summary,
+                   scenes=scenes, rallies=rallies, stage_timings=timings, warnings=warnings)
 
 
 def _synthetic_sequence(frame_count: int = 90) -> PoseSequence:

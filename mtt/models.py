@@ -1,11 +1,201 @@
 """MTT 公共数据结构和 MediaPipe 关键点标准。"""
 
 import math
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Optional
 
 Point = tuple[float, float]
 Rect = tuple[float, float, float, float]  # 原图像素 x1, y1, x2, y2
+
+
+@dataclass(frozen=True, order=True)
+class FrameSpan:
+    """原片上的非空半开区间。"""
+    start_frame: int
+    end_frame: int
+
+    def __post_init__(self):
+        if (type(self.start_frame) is not int or type(self.end_frame) is not int
+                or not 0 <= self.start_frame < self.end_frame):
+            raise ValueError("帧范围须满足 0 ≤ 起点 < 终点，且为整数")
+
+    def __len__(self):
+        return self.end_frame - self.start_frame
+
+    def __contains__(self, frame):
+        return self.start_frame <= frame < self.end_frame
+
+
+@dataclass(frozen=True)
+class VideoInfo:
+    fps: float
+    frame_count: int
+    width: int
+    height: int
+
+    def __post_init__(self):
+        if not 0 < self.fps < math.inf or min(self.frame_count, self.width, self.height) <= 0:
+            raise ValueError("视频帧率、帧数或尺寸无效")
+
+    @property
+    def duration_sec(self):
+        return self.frame_count / self.fps
+
+
+class TimelineMap:
+    """仅存片段起点与前缀和，按原片顺序映射，不对跳过的帧插值。"""
+    def __init__(self, spans, fps):
+        if not 0 < fps < math.inf:
+            raise ValueError("帧率须为有限正数")
+        self.fps = fps
+        self.spans = tuple(spans)
+        self._starts = tuple(s.start_frame for s in self.spans)
+        offsets = [0]
+        end = 0
+        for span in self.spans:
+            if span.start_frame < end:
+                raise ValueError("片段须按时间排序且不能重叠")
+            offsets.append(offsets[-1] + len(span))
+            end = span.end_frame
+        self.offsets = tuple(offsets)
+        self.frame_count = offsets[-1]
+
+    def original_to_local(self, frame):
+        i = bisect_right(self._starts, frame) - 1
+        if i < 0 or frame not in self.spans[i]:
+            return None
+        return i, frame - self._starts[i]
+
+    def local_to_original(self, segment_index, frame):
+        if not 0 <= segment_index < len(self.spans) or not 0 <= frame < len(self.spans[segment_index]):
+            raise IndexError("片段或帧号越界")
+        return self._starts[segment_index] + frame
+
+    def original_to_compact(self, frame):
+        local = self.original_to_local(frame)
+        return None if local is None else self.offsets[local[0]] + local[1]
+
+    def compact_to_original(self, frame):
+        if not 0 <= frame < self.frame_count:
+            raise IndexError("导出帧号越界")
+        i = bisect_right(self.offsets, frame) - 1
+        return self.local_to_original(i, frame - self.offsets[i])
+
+    def original_to_compact_sec(self, seconds):
+        frame = self.original_to_compact(math.floor(seconds * self.fps + 1e-9))
+        return None if frame is None else frame / self.fps
+
+    def compact_to_original_sec(self, seconds):
+        return self.compact_to_original(math.floor(seconds * self.fps + 1e-9)) / self.fps
+
+
+@dataclass(frozen=True)
+class ClipConfig:
+    start_sec: float = 0.0
+    end_sec: float | None = None
+    preview_sec: float | None = None
+    skip_mode: str = "off"
+    export_mode: str = "compact"
+    scene_mode: str = "all_valid"
+    preset: str = "doubles_training"
+    selected_rallies: tuple[int, ...] | None = None
+    force_keep_spans: tuple[FrameSpan, ...] | None = None
+    detect_scene_cuts: bool = True
+    min_rally_sec: float = 1.2
+    idle_gap_sec: float = 2.0
+    pad_before_sec: float = 1.5
+    pad_after_sec: float = 1.0
+
+    def __post_init__(self):
+        for key, choices in (("skip_mode", ("off", "smart", "fast")),
+                             ("export_mode", ("compact", "full")),
+                             ("scene_mode", ("all_valid", "primary_only")),
+                             ("preset", ("doubles_training", "match", "solo_multiball"))):
+            if getattr(self, key) not in choices:
+                raise ValueError(f"{key} 仅支持 {', '.join(choices)}")
+        times = (self.start_sec, self.min_rally_sec, self.idle_gap_sec, self.pad_before_sec,
+                 self.pad_after_sec, self.end_sec, self.preview_sec)
+        if any(t is not None and not 0 <= t < math.inf for t in times):
+            raise ValueError("时间须为非负有限秒数")
+        if self.end_sec is not None and self.end_sec <= self.start_sec:
+            raise ValueError("结束时间须晚于开始时间")
+        if self.selected_rallies is not None:
+            ids = tuple(self.selected_rallies)
+            if any(type(i) is not int or i < 1 for i in ids) or len(ids) != len(set(ids)):
+                raise ValueError("回合编号须为不同的正整数")
+            object.__setattr__(self, "selected_rallies", ids)
+        if self.force_keep_spans is not None:
+            spans = tuple(s if isinstance(s, FrameSpan) else FrameSpan(*s) for s in self.force_keep_spans)
+            object.__setattr__(self, "force_keep_spans", spans)
+
+    def frame_span(self, video: VideoInfo) -> FrameSpan:
+        # 取时间戳落在 [start_sec, end_sec) 内的所有帧。
+        end = video.duration_sec if self.end_sec is None else min(video.duration_sec, self.end_sec)
+        start_frame = math.ceil(self.start_sec * video.fps - 1e-9)
+        end_frame = min(video.frame_count, math.ceil(end * video.fps - 1e-9))
+        if start_frame >= end_frame:
+            raise ValueError("所选时间范围内没有视频帧")
+        return FrameSpan(start_frame, end_frame)
+
+
+@dataclass
+class SceneSegment:
+    scene_id: int
+    start_frame: int
+    end_frame: int
+    start_sec: float
+    end_sec: float
+    kind: str = "playing"
+    has_table: bool = False
+    table_confidence: float = 0.0
+    representative_frame: int = 0
+    is_primary: bool = False
+    identity_ambiguous: bool = False
+    court: "CourtGeometry | None" = None
+    stats: dict = field(default_factory=dict)
+
+
+@dataclass
+class RallySegment:
+    rally_id: int
+    scene_id: int
+    start_frame: int
+    end_frame: int
+    start_sec: float
+    end_sec: float
+    status: str = "confirmed"
+    selected: bool = True
+    activity_score: float = 0.0
+    reason: str = ""
+    export_start_sec: float | None = None
+    export_end_sec: float | None = None
+    kept_spans: list[FrameSpan] = field(default_factory=list)
+
+
+def skipped_idle_seconds(rallies, fps):
+    frames = 0
+    for r in rallies:
+        if r.status in ("idle", "skipped_idle"):
+            count = r.end_frame - r.start_frame
+            if not r.selected:
+                frames += count
+            elif r.kept_spans:
+                frames += count - sum(map(len, r.kept_spans))
+    return frames / fps
+
+
+@dataclass
+class VideoScanResult:
+    video: VideoInfo
+    scenes: list[SceneSegment] = field(default_factory=list)
+    rallies: list[RallySegment] = field(default_factory=list)
+    recommended_preview_frame: int = 0
+    recommended_preview_sec: float = 0.0
+    kept_ratio: float = 0.0
+    skipped_idle_sec: float = 0.0
+    warnings: list[str] = field(default_factory=list)
+    video_path: str = ""
 
 
 @dataclass
@@ -32,6 +222,23 @@ class PlayerClothingProfile:
     lower: Any = None
     samples: int = 0
     locked: bool = False
+
+
+@dataclass
+class PreviewAnchor:
+    """只在本地会话内保存图像与外观，兼容原有三元组解包。"""
+    frame_index: int
+    scene_id: int
+    image: Any
+    ids: list[int]
+    court: CourtGeometry
+    boxes: dict[int, Rect] = field(default_factory=dict)
+    centers: dict[int, Point] = field(default_factory=dict)
+    clothing: dict[int, PlayerClothingProfile] = field(default_factory=dict)
+    positions: dict[int, str] = field(default_factory=dict)
+
+    def __iter__(self):
+        return iter((self.image, self.ids, self.court))
 
 
 @dataclass
@@ -89,7 +296,7 @@ class ComputeConfig:
         if (any(type(i) is not int or i < 1 for i in self.preview_ids)
                 or len(set(self.preview_ids)) != len(self.preview_ids)
                 or len(self.preview_ids) > self.max_players):
-            raise ValueError("首帧编号须为不同的正整数，数量不能超过人数上限")
+            raise ValueError("预览编号须为不同的正整数，数量不能超过人数上限")
         if self.court_roi is not None:
             x1, y1, x2, y2 = self.court_roi
             if not (0 <= x1 < x2 < math.inf and 0 <= y1 < y2 < math.inf):
@@ -170,6 +377,8 @@ class Stroke:
     active_side: str = ""
     raw_impact_frame: int | None = None
     impact_source: str = "wrist_peak"
+    scene_id: int | None = None
+    rally_id: int | None = None
 
     def __post_init__(self):
         if self.raw_impact_frame is None:
@@ -264,6 +473,11 @@ class AnalysisReport:
     players: list[PlayerReport] = field(default_factory=list)
     ball: BallTrack | None = None
     court: CourtGeometry | None = None
+    clip_summary: dict = field(default_factory=dict)
+    scenes: list[SceneSegment] = field(default_factory=list)
+    rallies: list[RallySegment] = field(default_factory=list)
+    stage_timings: dict[str, float] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 def dataclass_to_dict(value: Any) -> Any:

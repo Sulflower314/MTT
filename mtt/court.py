@@ -1,4 +1,4 @@
-"""从视频开头的固定视角估计球台、站位和球路搜索范围。"""
+"""从同一机位的局部背景估计球台、站位和球路搜索范围。"""
 
 from dataclasses import dataclass
 import math
@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
-from .models import CourtGeometry, Rect
+from .models import CourtGeometry, FrameSpan, Rect
+from .video import _capture, _read_frames, _video_info
 
 if TYPE_CHECKING:
     from .ball import TableConfig
@@ -25,43 +26,41 @@ class _Surface:
     clipped: bool
 
 
-def _background(path):
-    cap = cv2.VideoCapture(str(path))
+def _background(path, anchor_frame, frame_span):
     width = height = 0
     samples = []
     try:
-        if not cap.isOpened():
-            return None, width, height
-        size = [cap.get(prop) for prop in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT)]
-        if all(math.isfinite(value) and value > 0 for value in size):
-            width, height = map(int, size)
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        stride = max(1, min(18, round(fps * .18))) if math.isfinite(fps) and fps > 0 else 4
-        for index in range(10 * stride):
-            if not cap.grab():
-                break
-            if index % stride:
-                continue
-            ok, frame = cap.retrieve()
-            if not ok or frame is None or frame.ndim != 3 or frame.shape[2] != 3:
-                continue
-            if samples and frame.shape[:2] != (height, width):
-                break
-            height, width = frame.shape[:2]
-            scale = min(1, 960 / max(width, height))
-            if scale < 1:
-                frame = cv2.resize(frame, (max(1, round(width * scale)),
-                                           max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
-            thumbnail = cv2.resize(frame, (48, 28), interpolation=cv2.INTER_AREA)
-            if not samples:
-                first = thumbnail
-            elif np.mean(np.max(cv2.absdiff(first, thumbnail), axis=2) > 34) > .33:
-                break
-            samples.append(frame)
-    except cv2.error:
+        with _capture(path) as cap:
+            info = _video_info(cap)
+            width, height = info.width, info.height
+            start = frame_span.start_frame if frame_span is not None else 0
+            stop = min(frame_span.end_frame, info.frame_count) if frame_span is not None else info.frame_count
+            if start >= stop:
+                return None, width, height
+            radius = math.floor(info.fps)
+            if anchor_frame is None:
+                # 无锚点时沿用从片头（或选区起点）观察约两秒的行为。
+                anchor_frame = min(start + radius, stop - 1)
+            elif type(anchor_frame) is not int or not 0 <= anchor_frame < info.frame_count:
+                raise ValueError("球台检测锚点帧超出视频范围")
+            low = max(start, anchor_frame - radius)
+            high = min(stop, anchor_frame + radius + 1)
+            if low >= high:
+                return None, width, height
+            indices = np.linspace(low, high - 1, min(11, high - low)).round().astype(int)
+            for _, _, frame in _read_frames(cap, path, info.fps, indices):
+                if frame.ndim != 3 or frame.shape[2] != 3:
+                    continue
+                if samples and frame.shape[:2] != (height, width):
+                    break
+                height, width = frame.shape[:2]
+                scale = min(1, 960 / max(width, height))
+                if scale < 1:
+                    size = max(1, round(width * scale)), max(1, round(height * scale))
+                    frame = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+                samples.append(frame)
+    except (RuntimeError, cv2.error):
         pass
-    finally:
-        cap.release()
     return (np.median(samples, axis=0).astype(np.uint8) if samples else None), width, height
 
 
@@ -125,16 +124,18 @@ def _surfaces(hsv, lines):
     height, width = hsv.shape[:2]
     size = max(3, round(min(width, height) / 39) | 1)
     close = cv2.getStructuringElement(cv2.MORPH_RECT, (size, size))
+    narrow_close = np.ones((max(3, size//2), max(3, 2*size//3)), np.uint8)
     opening = np.ones((3, 3), dtype=np.uint8)
     candidates = []
     masks = (((34, 45, 36), (92, 255, 250)), ((85, 55, 34), (137, 255, 255)),
              ((117, 28, 42), (153, 155, 255)), ((0, 0, 29), (179, 58, 143)),
-             ((80, 8, 70), (125, 70, 155)))
+             ((80, 8, 70), (125, 70, 155)), ((85, 160, 34), (137, 255, 255)))
     for index, (low, high) in enumerate(masks):
+        saturated_blue = index == len(masks) - 1
         mask = cv2.inRange(hsv, low, high)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, opening)
-        # 灰蓝台面常在低视角呈窄带，过大的闭运算会与网带和支架粘连。
-        kernel = np.ones((max(3, size//2), max(3, 2*size//3)), np.uint8) if index == 4 else close
+        # 蓝色窄台面用较小的闭运算，减少与网带、支架或衣服粘连。
+        kernel = narrow_close if index == 4 or saturated_blue else close
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for contour in contours:
@@ -151,6 +152,8 @@ def _surfaces(hsv, lines):
             borders = (x1 <= 1, y1 <= 1, x2 >= width - 2, y2 >= height - 2)
             if sum(map(int, borders)) > 1 or y2 < .23 * height or y1 > .89 * height:
                 continue
+            if saturated_blue and span > .86 * width and any(borders):
+                continue
             fill = area * width * height / cv2.contourArea(quad)
             if fill < .69:
                 continue
@@ -160,6 +163,9 @@ def _surfaces(hsv, lines):
                 rails.append(_matching_line(lines, start, end, tolerance)[0])
             rail_score = sum(sorted(rails)[-3:]) / 3
             supported_edges = sum(rail > .23 for rail in rails)
+            # 同色相时用饱和度分离台面，至少两条白边共同支持轮廓。
+            if saturated_blue and (supported_edges < 2 or max(rails) < .50):
+                continue
             if span > .86 * width and supported_edges < 2:
                 continue
             if index == 4 and (any(borders) or span < .19 * width or span < 3 * depth):
@@ -322,9 +328,10 @@ def _configuration(table, roi, width, height):
 
 
 def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
-                 court_roi: Rect | None = None) -> CourtGeometry:
+                 court_roi: Rect | None = None, *, anchor_frame: int | None = None,
+                 frame_span: FrameSpan | None = None) -> CourtGeometry:
     """返回原图像素布局。ROI 指定可见台面边界，标量校正单独覆盖网和台高。"""
-    background, width, height = _background(video_path)
+    background, width, height = _background(video_path, anchor_frame, frame_span)
     manual, roi = _configuration(table, court_roi, width, height)
     if not width or not height:
         return CourtGeometry(width, height)

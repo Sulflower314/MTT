@@ -204,8 +204,17 @@ def _backend_errors(kind):
         raise kind(str(exc)) from exc
 
 
-def _batches(path, size):
-    with closing(read_video(path)) as source:
+def _clip_frames(path, span, fps):
+    from .video import read_video_range
+
+    with closing(read_video_range(path, span.start_frame, span.end_frame)) as source:
+        for index, _, image in source:
+            local = index - span.start_frame
+            yield local, local / fps, image
+
+
+def _batches(path, size, span=None, fps=None):
+    with closing(read_video(path) if span is None else _clip_frames(path, span, fps)) as source:
         while batch := list(islice(source, size)):
             yield batch
 
@@ -219,7 +228,8 @@ def _detect(detector, images):
         return result
 
 
-def _stream(path, estimator, detector, config, info, table, enable_reid, face_hook, court):
+def _stream(path, estimator, detector, config, info, table, enable_reid, face_hook, court,
+            frame_span=None, tracking_context=None):
     from .tracker import PlayerTracker, stable_sequences
 
     fps = video_fps(path)
@@ -271,13 +281,15 @@ def _stream(path, estimator, detector, config, info, table, enable_reid, face_ho
             if ball:
                 ball.update(index, image, candidates[j])
 
-    run_pipeline(_batches(path, size), infer, consume, config.use_pipeline)
+    run_pipeline(_batches(path, size, frame_span, fps), infer, consume, config.use_pipeline)
+    if frame_span is not None and len(history) != len(frame_span):
+        raise RuntimeError("选区解码不完整，请检查源视频或缩短范围")
     info.update(pose_seconds=elapsed, pose_fps=len(history)/elapsed if elapsed else 0,
                 pipeline_active=config.use_pipeline)
     if court is not None:
         sequences = stable_sequences(history, fps, width, height, court=court,
                                      max_players=config.max_players, preview_ids=config.preview_ids,
-                                     info=info)
+                                     info=info, **(tracking_context or {}))
     else:
         sequences = stable_sequences(history, fps, width, height)
     if not sequences:
@@ -305,14 +317,60 @@ def _estimator(name, gpu, config, info, options):
     return _BACKENDS[name](**opts)
 
 
+class InferenceSession(ExitStack):
+    """任务内持有推理权重。时序检测器在段首重置，跟踪器在 _stream 内重建。"""
+    def __init__(self):
+        super().__init__()
+        self._poses = {}
+        self._balls = {}
+        self._status = None
+        self.pose_fallback = None
+
+    def status(self):
+        if self._status is None:
+            self._status = gpu_status()
+        return self._status
+
+    def estimator(self, name, config, info, options):
+        if name not in self._poses:
+            model = _estimator(name, True, config, info, options)
+            self.callback(model.close)
+            self._poses[name] = model
+        else:
+            reset = getattr(self._poses[name], "reset", None)
+            if reset:
+                reset()
+        return self._poses[name]
+
+    def ball_detector(self, settings, info, factory=None):
+        key = (settings.ball_device, settings.ball_backend, settings.ball_weights, id(factory))
+        if key not in self._balls:
+            detector = create_detector(settings, info, factory)
+            if hasattr(detector, "close"):
+                self.callback(detector.close)
+            metadata = {k: info[k] for k in ("ball_backend", "ball_device", "ball_fallback") if k in info}
+            self._balls[key] = detector, metadata
+        else:
+            detector, metadata = self._balls[key]
+            info.update(metadata)
+            reset = getattr(detector, "reset", None)
+            if reset:
+                reset()
+        return detector
+
+
 def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_hook=None,
                        track_ball=False, table=None, ball_detector_factory=None,
-                       court: CourtGeometry | None = None, **options):
+                       court: CourtGeometry | None = None, frame_span=None, session=None,
+                       tracking_context=None, **options):
     start = perf_counter()
     gpu = config.mode in ("gpu", "hybrid") and config.pose_device != "cpu"
     if gpu or (track_ball and config.mode in ("gpu", "hybrid") and config.ball_device != "cpu"
                and (config.ball_weights or config.ball_backend != "auto" or ball_detector_factory)):
-        info["gpu_status"] = gpu_status()
+        info["gpu_status"] = session.status() if session is not None else gpu_status()
+    if gpu and session is not None and session.pose_fallback:
+        info["pose_fallback"] = session.pose_fallback
+        gpu = False
     fallback = False
     while True:
         name = config.gpu_backend if gpu else backend
@@ -322,18 +380,26 @@ def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_h
                 detector = None
                 if track_ball:
                     with _backend_errors(_BallFailure):
-                        detector = create_detector(config, info, ball_detector_factory)
-                        if hasattr(detector, "close"):
-                            stack.callback(detector.close)
+                        if session is not None:
+                            detector = session.ball_detector(config, info, ball_detector_factory)
+                        else:
+                            detector = create_detector(config, info, ball_detector_factory)
+                            if hasattr(detector, "close"):
+                                stack.callback(detector.close)
                         if info["ball_device"] == "gpu":
                             if config.ball_device == "cpu" or config.mode in ("cpu", "api"):
                                 raise ValueError("所选 CPU 模式不支持 GPU 球检测器")
                         elif config.ball_device == "gpu":
                             raise RuntimeError("GPU 球检测需要指定有效 ball_weights 或 GPU 检测器")
                 with _backend_errors(_PoseFailure):
-                    estimator = _estimator(name, gpu, config, info, options)
-                    stack.callback(estimator.close)
-                result = _stream(path, estimator, detector, config, info, table, enable_reid, face_hook, court)
+                    if gpu and session is not None:
+                        estimator = session.estimator(name, config, info, options)
+                    else:
+                        # MediaPipe VIDEO 内部带时序跟踪，每段须用独立实例。
+                        estimator = _estimator(name, gpu, config, info, options)
+                        stack.callback(estimator.close)
+                result = _stream(path, estimator, detector, config, info, table, enable_reid,
+                                 face_hook, court, frame_span, tracking_context)
                 active = gpu or info["ball_device"] == "gpu"
                 info.update(gpu_name=info.get("gpu_status", {}).get("gpu_name") if active else None,
                             fp16_active=bool((gpu and getattr(estimator, "fp16_active", False)) or
@@ -346,6 +412,8 @@ def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_h
             if config.mode != "hybrid":
                 raise RuntimeError(f"GPU 姿态后端 {name} 不可用：{exc}") from exc
             info["pose_fallback"] = f"{name} 不可用，回退 CPU：{exc}"
+            if session is not None:
+                session.pose_fallback = info["pose_fallback"]
             gpu = False
         except _BallFailure as exc:
             auto = config.ball_backend == "auto" and config.ball_device == "auto" and not ball_detector_factory
@@ -417,13 +485,15 @@ def _mapped_pose(original, refined, crop, width, height):
     return replace(original, landmarks=points)
 
 
-def refine_sequences(video_path, sequences: dict[int, PoseSequence]) -> dict[int, PoseSequence]:
+def refine_sequences(video_path, sequences: dict[int, PoseSequence], *, frame_span=None) -> dict[int, PoseSequence]:
     """在锁定球员的带边距裁切上逐帧运行 MediaPipe，并映射回原图。"""
     frames = {key: list(sequence.frames) for key, sequence in sequences.items()}
     if not any(frame.landmarks for poses in frames.values() for frame in poses):
         return dict(sequences)
     with ExitStack() as stack:
-        source = stack.enter_context(closing(read_video(video_path)))
+        frames_in = (read_video(video_path) if frame_span is None else
+                     _clip_frames(video_path, frame_span, next(iter(sequences.values())).fps))
+        source = stack.enter_context(closing(frames_in))
         estimator = None
         for index, seconds, image in source:
             height, width = image.shape[:2]

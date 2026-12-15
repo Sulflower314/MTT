@@ -1,29 +1,46 @@
-# MTT V3 架构与接口
+# MTT V4 架构与接口
 
-## V3 模块约定
+## V4 时间轴与模块契约
+
+- 公共类型见 `mtt/models.py`。所有选段均用原片帧半开区间 `FrameSpan(start_frame, end_frame)`，片内算法从 0 计帧。旧 Stroke 和 phases 仍是闭区间。按原片时间顺序构建 `TimelineMap(spans, fps)`，original_to_local 返回 (片段下标, 片内帧)，original_to_compact 返回导出帧，跳过时均返回 None。反向使用 local_to_original(index, frame) 和 compact_to_original(frame)。full 导出整部原片，未选帧不做姿态标注，时间不压缩。
+- video.probe_video(path) 返回 VideoInfo，read_frame_at(path, frame_index=None, time_sec=None) 返回 BGR 图。read_video_range、sample_video 和 read_video_spans 均迭代 (原片帧号, 原片秒, BGR)。court.detect_court 新增 anchor_frame 和 frame_span 两个可选关键字。
+- rally.scan_video_segments(video_path, clip_config=..., sample_fps=6.0) 返回 VideoScanResult。scenes、rallies 按时间顺序覆盖整个选区，含跳过段，编号均从 1 开始且全片唯一。ClipConfig.frame_span(video) 将秒转换为选区。selected_rallies 是用户明确指定的编号，None 沿用自动选择。force_keep_spans 是原片帧区间。primary_only 只保留 is_primary。rally.parse_timecode(text) 返回秒，format_timecode(seconds) 返回字符串。
+- tracker.preview_players(video_path, frame_index=None, *, time_sec=None, scene_id=1, frame_span=None, ...) 返回可解包的 PreviewAnchor。pipeline.analyze_video 新增 clip_config=None, scan_result=None, preview_anchor=None。姿态、球路、精修只接收片内连续帧。一次任务使用 `with pose.InferenceSession() as session`，调用 scheduled_analysis(..., frame_span=span, session=session, tracking_context=context)，context 是传给 stable_sequences 的额外关键字字典。refine_sequences(..., frame_span=span) 和 ball.track_ball(..., frame_span=span)。pipeline 使用 session.ball_detector(settings, info, factory) 代替分段创建和关闭，session 统一关闭。每段重置时序状态。
+- write_annotated_video 新增 timeline=None, export_mode="compact", scenes=(), rallies=()。提供 timeline 时，各人的 PoseSequence.frames 按保留帧紧凑排列（长度 timeline.frame_count，缺人补空姿态），每个 PoseFrame 的 frame_index 和 timestamp、Stroke、球路事件均已回写原片坐标。按 SceneSegment.court 绘制，禁止跨段连线。
+- 报告 frame_count 为分析帧数，clip_summary 包含 start_sec, end_sec, kept_ratio, skipped_idle_sec, skip_mode, export_mode, scene_mode, preset。每个 RallySegment 写入 export_start_sec、export_end_sec，紧凑版跳过段为 None。SceneSegment.stats 保存分机位统计，identity_ambiguous 提示确认，Stroke.scene_id/rally_id 标记来源。warnings 为字符串列表，stage_timings 按秒记录。外观和锚点图像不进入报告。
+
+## 选段和跨机位处理
+
+扫描按默认每秒 6 帧取缩略图，利用分区角点双向光流估计全局运动。比较对齐后的灰度和色度变化、HSV 直方图、台面几何，在可疑切点附近逐帧复核。邻帧的重复节律用于标记疑似慢放。强烈持续运镜、特写、回放单列，人工保留这些镜头时排除实速统计。推荐帧优先来自首个入选回合的活动区，综合台面、两侧人形轮廓、网线和清晰度打分。
+
+空闲、疑似开始、打球中、疑似结束四种状态在单个镜头内转换。按原片 FPS 对前后留白取整，合并相邻短停顿。手动恢复区间先裁到当前回合，再合并重叠部分。报告的 kept_spans 保留精确片段，支持一个回合内多次局部恢复。skipped_idle_sec 仅统计跳过的空闲帧，保留率以整个选区为分母。
+
+有匹配的扫描缓存时优先使用。未指定回合且使用全部机位时，短于最短回合的片段可直接分析。off 模式启用切镜检测时先抽查五处，明显变化才触发完整扫描，单镜头省去活动粗扫。短暂插入后很快切回的机位可能落在抽查点之间，建议先用 scan 或网页检查时间轴。关闭切镜检测后按单机位处理。
+
+## 兼容接口
 
 1. `court.detect_court(video_path, table=None, court_roi=None) -> CourtGeometry`。原图像素，矩形为左上、右下 x1,y1,x2,y2，网柱为两个顶点。side 左右对打，end 远近对打。source 取 auto/manual/fallback。低置信度布局放宽约束。
-2. `pose.scheduled_analysis(..., court=court)` 透传给 `PlayerTracker(fps, enable_reid, face_hook, court=court)`，有球场时默认衣着锁定。调用 `stable_sequences(history, fps, width, height, court=court, max_players=config.max_players, preview_ids=config.preview_ids, info=info)`。info["locked_players"] 为已固化模板的最终编号列表。首帧候选按中心横坐标排序，从 1 起，preview_ids 非空时按该编号选轨并保留编号。旧 target_players 只控制报告。预览接口 `tracker.preview_players(video_path, frame_index=0, *, config=None, table=None, backend="mediapipe") -> (BGR图, 编号列表, CourtGeometry)`。
+2. `pose.scheduled_analysis(..., court=court)` 透传给 `PlayerTracker(fps, enable_reid, face_hook, court=court)`，有球场时默认衣着锁定。调用 `stable_sequences(history, fps, width, height, court=court, max_players=config.max_players, preview_ids=config.preview_ids, info=info)`。info["locked_players"] 为已固化模板的最终编号列表。候选按躯干中心横坐标排序，从 1 起。旧 target_players 只控制报告。旧调用仍能将 PreviewAnchor 解包为 (BGR 图, 编号列表, CourtGeometry)。
 3. 锁定后按需调用 `pose.refine_sequences(video_path, sequences) -> dict`，再对每人调用 `smoothing.smooth_sequence(sequence) -> PoseSequence`。姿态坐标保持归一化。旧 scheduled_analysis 的联合检测入口保留兼容。
 4. `ball.track_ball(path, sequence, table=None, detector=None, *, court=None, players=None, config=None, info=None)`，players 是编号到 PoseSequence 的映射。传入 detector 实例，由调用者创建、关闭和处理回退。按配置批推理，诊断 detected_frames 只统计主轨实测帧。随后分拍、校正触球、指标与报告。
 
 ## 数据流与资源释放
 
-`analyze_video` 为每段视频分别执行 `_analyze_clip`。先采样中值背景，再用 HSV 分割、凸包四边形与霍夫白线选择台面和网顶。左右与远近对打分别按不同主轴划分站位区。只保留一套全片几何，明显转场或移动镜头应分段处理。手动台面框只应用于训练视频，旧 TableConfig 标量沿用于参考视频。
+`analyze_video` 按选中的片段执行 `_analyze_clip`。在机位内围绕代表帧采样中值背景，再用 HSV 分割、凸包四边形与霍夫白线选择台面和网顶。左右与远近对打分别按不同主轴划分站位区。切换机位后独立标定，手动台面框只应用于训练视频。
 
-姿态批处理后释放模型，必要时再次解码，按各轴 25% 边距裁切送入 MediaPipe IMAGE 模式。肩髋位置一致才接受精修，缺点保留原观测。One Euro 按时间戳处理每人的每个坐标，缺测重置。根据肩髋高度缩放防抖速度系数和分拍门限。球路使用独立解码，按球员姿态估计腕部相对肩部的动作窗口。回退时仅重跑失败的阶段。最后分拍、球路校核、指标、对比、可选点评和标注导出。
+InferenceSession 在任务内复用 GPU 姿态和球检测权重，任务结束或异常时统一关闭。MediaPipe VIDEO 自带时序跟踪，按段新建。每段重建球员关联、平滑、球轨搜索和插值状态，清空 TrackNet 三帧窗口、CPU 运动历史。跨段复用的自定义时序后端应提供 reset()。裁切精修再次解码该段，按各轴 25% 边距裁切送入 MediaPipe IMAGE 模式。肩髋位置一致才接受精修，缺点保留原观测。One Euro 按时间戳处理每人的每个坐标，缺测重置。根据肩髋高度缩放防抖速度系数和分拍门限。球路使用独立解码，按球员姿态估计腕部相对肩部的动作窗口。回退时仅重跑失败的阶段。最后分拍、球路校核、指标、对比、可选点评和标注导出。
 
 两个 FIFO 队列各容纳一批，解码器保留不足整批的末尾帧。主线程按批次推理，单个消费者核对帧号后依次更新关联和卡尔曼状态。正常结束发送哨兵，异常时取消事件与限时队列操作解除阻塞，等待工作线程退出并关闭生成器、视频句柄和模型。仅后端失败触发降级，重试从第 0 帧重建状态。`use_pipeline=False` 在当前线程顺序执行同样的函数，仍保留批量推理。切换批大小或精度可能导致模型浮点差异。
 
 ```python
-from mtt import ComputeConfig, analyze_video
-from mtt.ball import TableConfig
+from mtt import ClipConfig, ComputeConfig, analyze_video, scan_video_segments
 
 config = ComputeConfig(mode="hybrid", batch_size=16, use_fp16=True, use_pipeline=True,
                        enable_api_coach=False, ball_backend="auto")
+clip = ClipConfig(skip_mode="smart")
+scan = scan_video_segments("train.mp4", clip_config=clip)
 report = analyze_video("train.mp4", "out/session", compute_config=config,
-                       target_players="1,2", enable_reid=True, track_ball=True,
-                       table=TableConfig(net_x=640, net_top_y=390, table_y=440, length_px=900))
+                       clip_config=clip, scan_result=scan, enable_reid=True, track_ball=True)
 for player in report.players:
     print(player.player_id, len(player.strokes), player.coach)
 ```

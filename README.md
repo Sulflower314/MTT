@@ -1,4 +1,4 @@
-# MTT V3 乒乓球动作分析
+# MTT V4 乒乓球动作分析
 
 MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛选球员，再用台网和人体动作约束球路。程序按持拍手分拍，结合球路校核击球时刻，输出逐拍指标、DTW 动作对比和中文建议。默认使用本地 CPU、已有姿态模型和无需权重的球检测器。建议固定侧面机位，让球台两端、网顶、全身和持拍手都清晰入镜。训练视频与参考视频尽量采用相同取景。
 
@@ -7,20 +7,40 @@ MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛�
 在项目根目录用 PowerShell 运行，现有环境为 Windows、Python 3.13、`.venv` 和 `requirements.lock.txt` 中的依赖。
 
 ```powershell
-.venv\Scripts\python -m mtt demo --out out_demo_v3
+.venv\Scripts\python -m mtt demo --out out_demo_v4
 .venv\Scripts\python -m streamlit run app.py
 ```
 
-打开 `out_demo_v3/report.html` 查看结果。演示生成 30 FPS、90 帧的双人对练 MP4，使用已知合成姿态，逐帧打乱输入次序后关联身份。球心由解码后的视频检测。1 号球员有正手、反手、正手三拍，2 号球员有反手、正手两拍。预期过网 6 次、弹台 6 次，触拍帧为 15、30、45、60、75。简笔人用于验证流程，真人检测准确率需用实拍视频另行评估。
+打开 `out_demo_v4/report.html` 查看结果。演示生成 30 FPS、90 帧的双人对练 MP4，使用已知合成姿态，逐帧打乱输入次序后关联身份。球心由解码后的视频检测。1 号球员有正手、反手、正手三拍，2 号球员有反手、正手两拍。预期过网 6 次、弹台 6 次，触拍帧为 15、30、45、60、75。简笔人用于验证流程，真人检测准确率需用实拍视频另行评估。
 
 网页默认只监听本机，地址通常为 `http://127.0.0.1:8501`。在侧栏选择计算模式、目标球员、球追踪、外观防串号和对比方式。分析后用“查看球员”和“逐拍复盘”切换结果，展开“球轨迹与过网高度”查看观测。演示始终离线，沿用选人和追踪开关。网页把原片、预览和结果保存到 `out/streamlit/<随机目录>/`。浏览器无法播放 WebM 时可下载 MP4。按 Ctrl+C 停止服务。
 
-## 预览并锁定对打球员
+## 选段、预览与复盘
 
-1. 上传固定机位视频。在侧栏点“预览首帧台网与球员”，确认台面多边形和网线。灰色台面框表示置信度低。片头无人时可自动分析或先截掉片头。
-2. 如果选到了邻台，在“球台与球网校正”中填写台面的左、上、右、下四个原图像素坐标，例如 `120,287,520,306`。也可单独校正网柱横坐标、网顶和台面高度，再次预览。
-3. 留空时按出场率、身体尺度、腕部活动和站位自动筛选，默认至多两人。预览中选中编号后会覆盖侧栏目标球员。参考片单独选人和定位台面，不复用训练片首帧编号和 ROI。
-4. “识别精度”提供 One Euro 防抖、裁切精修 33 点、人数上限、预测区域放大、推理尺寸和置信度。精修会额外解码并运行 MediaPipe。结果页展开“球检测诊断”查看各类剔除数。
+1. 上传训练视频，用滑块或时间码选择原片范围。起点包含在内，终点不包含。例如 30 FPS 下从 00:10 到 00:12 分析第 300 至 359 帧。
+2. 快速扫描后检查回合表，手动恢复漏掉的短发球，取消误选的捡球或回放。网页默认智能保留。跳过比例很高时先复核时间轴，也可选完整分析。
+3. 从推荐画面开始，切换机位或输入时间，按秒、按帧微调。核对台面多边形、网线和候选编号。灰色台面框表示置信度低。若定位到邻台，可按原片像素填写左、上、右、下坐标，例如 `120,287,520,306`。也可校正网柱横坐标、网顶和台面高度。勾选要跟踪的球员，留空则自动筛选，默认至多两人。
+4. 开始分析后，按球员、机位、回合和拍次复盘。换机位后重新估计台网，按上下装颜色尝试沿用球员编号。有身份确认提示时，先核对该段画面再比较指标。外观特征仅在本地内存使用。
+
+## 先扫描再分析
+
+```powershell
+.venv\Scripts\python -m mtt scan "训练.mp4" --start 00:10 --end 02:30 --preset doubles_training
+.venv\Scripts\python -m mtt analyze "训练.mp4" --start 00:10 --end 02:30 --auto-skip --export-mode compact --out out/compact
+.venv\Scripts\python -m mtt analyze "训练.mp4" --start 00:10 --end 02:30 --skip-mode smart --rallies 2,4 --preview-time 00:21 --preview-ids 1 --out out/chosen
+.venv\Scripts\python -m mtt analyze "训练.mp4" --skip-mode fast --scene-mode primary_only --export-mode full --out out/full
+```
+
+时间以原片为准。回合编号包括时间轴上的未选段，请按同一区间和预设的扫描结果替换示例编号。预览时刻也应落在相应的选段内。
+
+| 参数 | 含义 |
+| --- | --- |
+| `--skip-mode` | 旧 `analyze` 默认 `off` 完整分析。网页和 `scan` 默认 `smart`，保留疑似打球。用 `fast` 更严格筛选，有漏掉短回合的风险。`--auto-skip` 可开启智能跳过，`--no-auto-skip` 关闭 |
+| `--preset` | 默认 `doubles_training` 兼顾双人训练中的单拍和连续对打。`match` 偏重连续回合。`solo_multiball` 允许单人练习和连续同侧动作 |
+| `--scene-mode` | 默认 `all_valid` 分析可信球台机位。`primary_only` 只选主机位。固定镜头可用 `--no-detect-scenes` 关闭切镜检测 |
+| `--export-mode` | 默认 `compact` 按时间拼接保留片段。`full` 输出整部原片，在选段上标注。两种模式都显示原片时间码 |
+
+报告中的原片帧号从 0 开始。紧凑版中，若第一段保留 10 到 12 秒，第二段保留 30 到 35 秒，则导出视频第 2 秒对应原片第 30 秒。原片时间按帧号和视频标称 FPS 换算，变帧率素材可能存在偏移。切镜头、慢放和活动识别依赖画面特征，可能误判，尤其是同色衣着、强烈运镜和遮挡。请在扫描后复核。
 
 ## 分析本地训练视频
 
@@ -32,7 +52,7 @@ MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛�
 .venv\Scripts\python -m mtt analyze "训练.mp4" --track-ball --net-x 640 --net-top-y 390 --table-y 440 --table-length-px 900 --out out/measured
 ```
 
-- `--preview-ids 1,3` 按首帧编号选轨，`--max-players 2` 设置自动筛选上限。每次使用单独的输出目录，同名结果会被覆盖。球员按最初稳定位置从左到右编号。默认 `--players all`，也可用正整数或逗号列表。只对选中球员分拍、计算指标和生成建议。未找到指定编号时提示可用编号。
+- `--preview-ids 1,3` 按预览画面的编号选轨，`--max-players 2` 设置自动筛选上限。每次使用单独的输出目录，同名结果会被覆盖。球员按最初稳定位置从左到右编号。默认 `--players all`，也可用正整数或逗号列表。只对选中球员分拍、计算指标和生成建议。未找到指定编号时提示可用编号。
 - V3 默认使用上衣与下装双区颜色锁定。锁定后在 1.8 秒内尝试按颜色与位置重接。`--reid` 保留旧外观辅助接口。长时间出画、同色衣着、完全遮挡、远处观众和机位移动仍可能引起漏检或换号。
 - 默认 `--template auto` 按类别匹配正反手模板。也可指定 `forehand`、`backhand`。使用 `--ref` 时优先取参考视频同编号球员，否则取首位球员，逐拍匹配首个同类动作。两种对比方式互斥。无匹配时保留指标。
 - 默认 `--track-ball`。侧视标定参数使用原视频像素，原点为左上角，x 向右、y 向下。依次指定网柱横坐标、网顶纵坐标、台面纵坐标及球台全长像素数。未提供的值用多帧中值背景、台面轮廓与白线估计，失败时使用低置信度默认布局。手动标定优先。用参考视频时请确保标定也适用。
@@ -42,9 +62,9 @@ MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛�
 本机使用 CUDA 版 PyTorch、torchvision 和 Ultralytics。先运行上面的演示生成输入，再在项目根目录执行以下命令。换成实拍素材时只需替换输入路径。混合模式加 `--no-api-coach` 可以全程离线运行。
 
 ```powershell
-.venv\Scripts\python -m mtt analyze out_demo_v3\demo.mp4 --compute-mode hybrid --batch-size 16 --fp16 --pipeline --no-api-coach --out out/gpu16
-.venv\Scripts\python -m mtt analyze out_demo_v3\demo.mp4 --compute-mode gpu --batch-size 1 --fp16 --no-pipeline --out out/serial
-.venv\Scripts\python -m mtt analyze out_demo_v3\demo.mp4 --compute-mode cpu --out out/cpu
+.venv\Scripts\python -m mtt analyze out_demo_v4\demo.mp4 --compute-mode hybrid --batch-size 16 --fp16 --pipeline --no-api-coach --out out/gpu16
+.venv\Scripts\python -m mtt analyze out_demo_v4\demo.mp4 --compute-mode gpu --batch-size 1 --fp16 --no-pipeline --out out/serial
+.venv\Scripts\python -m mtt analyze out_demo_v4\demo.mp4 --compute-mode cpu --out out/cpu
 ```
 
 - GPU 和混合模式优先使用 `models/yolo11l-pose.pt`，缺失或无法加载时尝试 `models/yolo11m-pose.pt`。可用 `--gpu-weights` 覆盖。核对报告中的显卡、实际后端和回退原因。要严格验证 GPU 姿态推理可选 `gpu`。

@@ -1,45 +1,60 @@
 """MTT 本地 Streamlit 界面。"""
 
 from dataclasses import replace
+from math import ceil
 from pathlib import Path
 from uuid import uuid4
 
+import altair as alt
 import cv2
 import streamlit as st
 
+from mtt import video as video_tools
 from mtt.pipeline import analyze_video, demo
-from mtt.models import ComputeConfig
+from mtt.models import ClipConfig, ComputeConfig, FrameSpan
 from mtt.ball import TableConfig, ball_backend_names
 from mtt.tracker import preview_players
-from mtt.reporting import LABELS, comparison_details, metric_table, overview
+from mtt.reporting import (
+    LABELS, clip_overview, comparison_details, export_frame, metric_table, overview,
+    rally_table, scene_table,
+)
 from mtt.video import make_web_preview
+from mtt.models import skipped_idle_seconds
 
 CHOICES = {"自动匹配正反手": "auto", "内置正手攻": "forehand",
            "内置反手攻": "backhand", "上传参考视频": "video"}
 
 
-def run_analysis(example, upload, choice, reference, config, options):
+def _save_upload(upload, filename):
+    uploads = st.session_state.setdefault("uploads", {})
+    key = (filename, upload.file_id)
+    if key not in uploads:
+        folder = Path("out") / "streamlit" / uuid4().hex
+        folder.mkdir(parents=True)
+        source = folder / filename
+        source.write_bytes(upload.getbuffer())
+        uploads[key] = source
+    return uploads[key]
+
+
+def run_analysis(example, source, choice, reference, config, options):
     folder = Path("out") / "streamlit" / uuid4().hex
     folder.mkdir(parents=True)
     if example:
         report = demo(folder, **options)
     else:
-        source = folder / "training.mp4"
-        source.write_bytes(upload.getbuffer())
-        ref = None
-        if choice == "video":
-            ref = folder / "reference.mp4"
-            ref.write_bytes(reference.getbuffer())
-            choice = "auto"
-        report = analyze_video(source, folder, ref, template=choice, compute_config=config, **options)
+        report = analyze_video(source, folder, reference, template="auto" if choice == "video" else choice,
+                               compute_config=config, **options)
     try:
-        preview = make_web_preview(report.output_files["annotated_video"], folder / "preview.webm")
+        annotated = report.output_files.get("annotated_video")
+        preview = make_web_preview(annotated, folder / "preview.webm") if annotated else None
     except (OSError, RuntimeError, cv2.error):
         preview = None
     return report, preview
 
 
 def show_result(report, preview):
+    timeline_report = report
     files = report.output_files.copy()
     st.subheader("合成演示结果" if report.metadata.get("mode") else "训练分析结果")
     for line in overview(report):
@@ -64,8 +79,10 @@ def show_result(report, preview):
         choices = {f"{p.player_id} 号球员": p for p in report.players}
         report = choices[st.selectbox("查看球员", list(choices))]
         files.update(report.output_files)
-        st.markdown("**AI 教练深度点评**" if report.metadata["coach_source"] == "api" else "**本地规则建议**")
-        st.text(report.coach)
+        if report.coach:
+            title = "AI 教练深度点评" if report.metadata.get("coach_source") == "api" else "本地规则建议"
+            st.markdown(f"**{title}**")
+            st.text(report.coach)
     for key in ("notice", "reference_notice", "coach_notice"):
         if key in report.metadata:
             st.warning(report.metadata[key])
@@ -75,22 +92,40 @@ def show_result(report, preview):
         column.metric(label, sum(s.label == key for s in report.strokes))
 
     player, review = st.columns([3, 2])
-    with player:
-        if preview:
-            st.video(str(preview), format="video/webm")
-        else:
-            st.info("当前编码器无法生成网页预览，请下载标注视频。")
-        st.download_button("下载标注视频", Path(files["annotated_video"]).read_bytes(),
-                           "annotated.mp4", "video/mp4")
+    seek_frame = 0
     with review:
-        if report.strokes:
-            i = st.selectbox("逐拍复盘", range(len(report.strokes)),
-                             format_func=lambda n: f"第 {n+1} 拍 · {LABELS[report.strokes[n].label]}")
+        scene_id = rally_id = None
+        if timeline_report.scenes:
+            scene_id = st.selectbox("复盘机位", [None, *(s.scene_id for s in timeline_report.scenes)],
+                                    format_func=lambda n: "全部机位" if n is None else f"机位 {n}")
+        rallies = [r for r in timeline_report.rallies if scene_id is None or r.scene_id == scene_id]
+        if rallies:
+            rally_id = st.selectbox("复盘回合", [None, *(r.rally_id for r in rallies)],
+                                    format_func=lambda n: "全部回合" if n is None else f"回合 {n}")
+        indices = [i for i, s in enumerate(report.strokes)
+                   if (scene_id is None or s.scene_id == scene_id) and (rally_id is None or s.rally_id == rally_id)]
+        if rally_id is not None:
+            segment = next(r for r in rallies if r.rally_id == rally_id)
+            seek_frame = export_frame(timeline_report, segment.start_frame, segment) or 0
+        elif scene_id is not None:
+            scene = next(s for s in timeline_report.scenes if s.scene_id == scene_id)
+            segment = next((r for r in rallies if r.export_start_sec is not None), None)
+            first_frame = segment.start_frame if segment else scene.start_frame
+            seek_frame = export_frame(timeline_report, first_frame, segment) or 0
+        if indices:
+            i = st.selectbox("逐拍复盘", indices, format_func=lambda n: f"第 {n+1} 拍 · "
+                             f"{LABELS.get(report.strokes[n].label, report.strokes[n].label)}")
             stroke = report.strokes[i]
             method = "球路触拍校核" if stroke.impact_source == "ball_contact" else "采用腕速峰值"
             st.caption(f"{method} · 腕峰帧 {stroke.raw_impact_frame} → 击球帧 {stroke.impact_frame}"
-                       f" · {stroke.impact_frame/report.fps:.2f} 秒")
-            result = report.comparisons[i]
+                       f" · 原片 {stroke.impact_frame/report.fps:.3f} 秒")
+            if timeline_report.clip_summary:
+                start = export_frame(timeline_report, stroke.start_frame)
+                impact = export_frame(timeline_report, stroke.impact_frame)
+                if impact is not None:
+                    seek_frame = impact if start is None else start
+                    st.caption(f"导出击球 {impact/report.fps:.3f} 秒 · 帧 {impact}")
+            result = report.comparisons[i] if i < len(report.comparisons) else None
             details = comparison_details(result)
             st.write(details[0])
             if result:
@@ -100,20 +135,174 @@ def show_result(report, preview):
                 with st.expander("关节与阶段误差"):
                     for line in details[1:split]:
                         st.write(line)
+        elif scene_id is not None or rally_id is not None:
+            st.caption("所选范围内没有该球员的拍次。")
+    with player:
+        if preview:
+            st.video(str(preview), format="video/webm", start_time=seek_frame / timeline_report.fps)
+        elif "annotated_video" in files:
+            st.info("当前编码器无法生成网页预览，请下载标注视频。")
+        if "annotated_video" in files:
+            st.download_button("下载标注视频", Path(files["annotated_video"]).read_bytes(),
+                               "annotated.mp4", "video/mp4")
     if report.metrics:
-        st.image(files["chart"], width="stretch")
-        st.dataframe(metric_table(report), hide_index=True)
+        if "chart" in files:
+            st.image(files["chart"], width="stretch")
+        rows = metric_table(report, timeline_report)
+        st.dataframe([rows[i] for i in indices if i < len(rows)], hide_index=True)
         st.caption("腕速以归一化坐标/秒计，髋部起伏为画面高度比例。内置模板仅供练习参考。")
-    st.caption(f"原视频和结果保存在本机 {Path(files['html']).parent}")
-    for col, key in zip(st.columns(5), ("html", "markdown", "json", "csv", "chart")):
-        path = Path(files[key])
-        col.download_button(path.name, path.read_bytes(), file_name=path.name)
+    if timeline_report.scenes or timeline_report.rallies:
+        with st.expander("分析机位与回合"):
+            if timeline_report.scenes:
+                st.dataframe(scene_table(timeline_report.scenes), hide_index=True)
+            if timeline_report.rallies:
+                st.dataframe(rally_table(timeline_report.rallies), hide_index=True)
+    if "html" in files:
+        st.caption(f"分析结果保存在本机 {Path(files['html']).parent}")
+    keys = [key for key in ("html", "markdown", "json", "csv", "chart") if key in files]
+    if keys:
+        for col, key in zip(st.columns(len(keys)), keys):
+            path = Path(files[key])
+            col.download_button(path.name, path.read_bytes(), file_name=path.name)
 
 
-def configure_court(upload, config, options):
+def _timecode(seconds):
+    minutes, milliseconds = divmod(round(seconds * 1000), 60000)
+    return f"{minutes:02d}:{milliseconds / 1000:06.3f}"
+
+
+def _clip_settings(source, info):
+    st.header("1. 原片与分析范围")
+    st.caption(f"{info.width} × {info.height} · {info.fps:.2f} FPS · {info.frame_count} 帧"
+               f" · {_timecode(info.duration_sec)}")
+    state = st.session_state
+    prefix = source.parent.name
+    range_key, start_key, end_key, error_key = (f"{prefix}-{name}" for name in ("range", "start", "end", "error"))
+
+    def sync_times():
+        start, end = state[range_key]
+        state[start_key], state[end_key] = _timecode(start / info.fps), _timecode(end / info.fps)
+        state.pop(error_key, None)
+
+    def read_time(index, key):
+        from mtt.rally import parse_timecode
+
+        bounds = list(state[range_key])
+        if state[key].strip() == _timecode(bounds[index] / info.fps):
+            state.pop(error_key, None)
+            return
+        try:
+            seconds = parse_timecode(state[key])
+            if seconds > info.duration_sec:
+                raise ValueError("时间超出视频时长")
+            bounds[index] = ceil(seconds * info.fps - 1e-9)
+            if not 0 <= bounds[0] < bounds[1] <= info.frame_count:
+                raise ValueError("起点须早于终点，且范围内至少包含一帧")
+        except ValueError as exc:
+            state[error_key] = str(exc)
+        else:
+            state[range_key] = tuple(bounds)
+            sync_times()
+
+    if range_key not in state:
+        state[range_key] = (0, info.frame_count)
+        sync_times()
+    start, end = st.slider("起止范围（原片帧，终点不包含）", 0, info.frame_count,
+                           key=range_key, on_change=sync_times)
+    cols = st.columns(2)
+    for col, label, index, key in zip(cols, ("起点 MM:SS", "终点 MM:SS"), (0, 1), (start_key, end_key)):
+        col.text_input(label, key=key, on_change=read_time, args=(index, key))
+    cols = st.columns(3)
+    preset = cols[0].selectbox("训练预设", ["doubles_training", "match", "solo_multiball"])
+    skip = cols[1].selectbox("跳过模式", ["smart", "off", "fast"])
+    export = cols[2].selectbox("导出模式", ["compact", "full"])
+    primary = st.checkbox("仅主机位")
+    detect = st.checkbox("检测镜头切换", value=True)
+    error = state.get(error_key) or ("请至少选择一帧。" if start >= end else None)
+    if error:
+        st.error(error)
+        return None
+    return ClipConfig(start_sec=start / info.fps, end_sec=end / info.fps,
+                      preset=preset, skip_mode=skip, export_mode=export, detect_scene_cuts=detect,
+                      scene_mode="primary_only" if primary else "all_valid")
+
+
+def _scan_strip(result, rallies, span):
+    rows = [{"条带": "机位", "编号": s.scene_id, "开始": s.start_sec, "结束": s.end_sec,
+             "状态": "主机位" if s.is_primary else "其他机位"} for s in result.scenes]
+    rows += [{"条带": "回合", "编号": r.rally_id, "开始": r.start_sec, "结束": r.end_sec,
+              "状态": "保留" if r.selected else "跳过"} for r in rallies]
+    axis = alt.X("开始:Q", title="原片时间（秒）", scale=alt.Scale(
+        domain=[span.start_frame / result.video.fps, span.end_frame / result.video.fps], nice=False))
+    bars = alt.Chart(alt.Data(values=rows)).mark_bar(stroke="white", strokeWidth=0.6).encode(
+        x=axis, x2="结束:Q", y=alt.Y("条带:N", sort=["机位", "回合"], title=None),
+        color=alt.Color("状态:N", scale=alt.Scale(domain=["主机位", "其他机位", "保留", "跳过"],
+                                                range=["#186d8c", "#8a64b4", "#087f61", "#b45933"])),
+        tooltip=["条带:N", "编号:O", "状态:N", "开始:Q", "结束:Q"],
+    )
+    cuts = [{"开始": s.start_sec} for s in result.scenes[1:]]
+    switches = alt.Chart(alt.Data(values=cuts)).mark_rule(strokeDash=[3, 3], color="#313b48").encode(x=axis)
+    st.altair_chart((bars + switches).properties(height=84), width="stretch")
+
+
+def _show_scan(result, config, token):
+    span = config.frame_span(result.video)
+    fps = result.video.fps
+    primary = {s.scene_id for s in result.scenes if s.is_primary}
+    selections = st.session_state.setdefault("rally_selections", {}).setdefault(token, {})
+    selected = []
+    effective = []
+    export_offset = 0
+    if result.rallies:
+        with st.expander("选择分析回合"):
+            for r in result.rallies:
+                allowed = config.scene_mode == "all_valid" or r.scene_id in primary
+                action = "保留" if r.selected else "恢复"
+                choice = st.checkbox(f"{action}回合 {r.rally_id} · {_timecode(r.start_sec)} → {_timecode(r.end_sec)}",
+                                     value=allowed and selections.get(r.rally_id, r.selected),
+                                     key=f"keep-{token}-{r.rally_id}-{allowed}", disabled=not allowed)
+                if allowed:
+                    selections[r.rally_id] = choice
+                if choice and allowed:
+                    selected.append(r.rally_id)
+    selected_ids = set(selected)
+    for rally in result.rallies:
+        keep = rally.rally_id in selected_ids
+        start = end = None
+        if config.export_mode == "full":
+            start, end = rally.start_sec, rally.end_sec
+        elif keep:
+            start = export_offset / fps
+            export_offset += rally.end_frame - rally.start_frame
+            end = export_offset / fps
+        reason = rally.reason
+        if config.scene_mode == "primary_only" and rally.scene_id not in primary:
+            reason = "仅保留主机位"
+        elif keep != rally.selected:
+            reason = "手动恢复" if keep else "手动取消"
+            if rally.reason:
+                reason += f" · {rally.reason}"
+        effective.append(replace(rally, selected=keep, reason=reason,
+                                 export_start_sec=start, export_end_sec=end))
+    kept = sum(r.end_frame - r.start_frame for r in effective if r.selected)
+    summary = dict(kept_ratio=kept / len(span), skipped_idle_sec=skipped_idle_seconds(effective, fps))
+    for line in clip_overview(summary):
+        st.caption(line)
+    for warning in result.warnings:
+        st.warning(warning)
+    if result.scenes or effective:
+        _scan_strip(result, effective, span)
+    if result.scenes:
+        st.dataframe(scene_table(result.scenes, effective), hide_index=True)
+    if effective:
+        st.dataframe(rally_table(effective), hide_index=True)
+    return tuple(selected)
+
+
+def configure_court(config):
     with st.expander("球台与球网校正"):
         roi_text = st.text_input("台面范围（左、上、右、下）", placeholder="120,287,520,306")
-        st.caption("均为原视频像素，留空自动识别。修改后可重新预览。")
+        st.caption("使用原片像素坐标，留空自动识别。")
         net_x = st.number_input("球网横坐标", min_value=0, value=None)
         net_y = st.number_input("网顶纵坐标", min_value=0, value=None)
         table_y = st.number_input("台面纵坐标", min_value=0, value=None)
@@ -123,45 +312,129 @@ def configure_court(upload, config, options):
     except ValueError:
         st.error("请用逗号分隔台面左上、右下四个像素坐标。")
         return None
-    table = TableConfig(net_x, net_y, table_y)
-    options["table"] = table
-    signature = (upload.file_id, config, table)
-    if st.session_state.get("court_key") != signature:
-        st.session_state.pop("court_preview", None)
-        st.session_state.pop("player_selection", None)
-        st.session_state.court_key = signature
-    if st.sidebar.button("预览首帧台网与球员"):
-        source = Path("out") / "streamlit" / f"preview-{uuid4().hex}.mp4"
-        source.parent.mkdir(parents=True, exist_ok=True)
+    return config, TableConfig(net_x, net_y, table_y)
+
+
+def _show_preview(source, result, clip, config, table, token, recommend):
+    span = clip.frame_span(result.video)
+    first, last, fps = span.start_frame, span.end_frame - 1, result.video.fps
+    scenes = {s.scene_id: s for s in result.scenes}
+    state = st.session_state
+    frame_key, time_key, scene_key, error_key = (f"preview-{token}-{name}"
+                                                 for name in ("frame", "time", "scene", "error"))
+
+    def set_frame(frame):
+        frame = min(last, max(first, frame))
+        state[frame_key] = frame
+        state[time_key] = _timecode(frame / fps)
+        state[scene_key] = next((s.scene_id for s in scenes.values() if s.start_frame <= frame < s.end_frame),
+                                next(iter(scenes), 1))
+        state.pop(error_key, None)
+
+    def jump():
+        from mtt.rally import parse_timecode
+
         try:
-            source.write_bytes(upload.getbuffer())
-            with st.spinner("正在采样台面并识别首帧球员…"):
-                st.session_state.court_preview = preview_players(source, config=config, table=table)
+            frame = round(parse_timecode(state[time_key]) * fps)
+            if not first <= frame <= last:
+                raise ValueError("预览时间超出分析范围")
+        except ValueError as exc:
+            state[error_key] = str(exc)
+        else:
+            set_frame(frame)
+
+    def switch_scene():
+        scene = scenes[state[scene_key]]
+        set_frame(min(scene.end_frame - 1, max(scene.start_frame, scene.representative_frame)))
+
+    if recommend or frame_key not in state:
+        set_frame(result.recommended_preview_frame)
+    frame = state[frame_key]
+    if scenes:
+        st.selectbox("预览机位", list(scenes), format_func=lambda n: f"机位 {n}",
+                     key=scene_key, on_change=switch_scene)
+    if first != last:
+        st.slider("预览时间轴（按原片帧）", first, last, key=frame_key,
+                  on_change=lambda: set_frame(state[frame_key]))
+    st.text_input("跳转原片时间 MM:SS", key=time_key, on_change=jump)
+    cols = st.columns(4)
+    second = max(1, round(fps))
+    for col, label, shift in zip(cols, ("−1 秒", "−1 帧", "+1 帧", "+1 秒"), (-second, -1, 1, second)):
+        col.button(label, key=f"step-{token}-{shift}-{label}", on_click=set_frame, args=(frame + shift,))
+    if error_key in state:
+        st.error(state[error_key])
+    scene = scenes.get(state[scene_key])
+    st.caption(f"原片 {_timecode(frame / fps)} · 第 {frame} 帧")
+    if scene and scene.identity_ambiguous:
+        st.warning(f"机位 {scene.scene_id} 的球员身份待确认，请核对预览编号。")
+
+    signature = (source, frame, state[scene_key], config, table)
+    cached = state.get("preview_cache")
+    if cached is None or cached[0] != signature:
+        scene_span = FrameSpan(scene.start_frame, scene.end_frame) if scene else span
+        try:
+            with st.spinner("正在识别当前帧的台网与球员…"):
+                anchor = preview_players(source, frame_index=frame, scene_id=state[scene_key],
+                                         frame_span=scene_span, config=config, table=table)
         except (OSError, RuntimeError, ValueError, cv2.error) as exc:
-            st.error(f"预览失败，{exc}")
-        finally:
-            source.unlink(missing_ok=True)
-    if "court_preview" in st.session_state:
-        image, ids, court = st.session_state.court_preview
-        st.image(image, channels="BGR", width="stretch")
-        st.caption(f"原图 {court.width} × {court.height} · 台网置信度 {court.confidence:.0%}")
-        if court.table_bbox:
-            st.caption("台面范围 " + ", ".join(str(round(n)) for n in court.table_bbox))
-        chosen = st.multiselect("锁定首帧编号（留空自动选人）", [str(n) for n in ids],
-                                max_selections=config.max_players, key="player_selection")
-        if chosen:
-            config = replace(config, preview_ids=tuple(map(int, chosen)))
-            options["target_players"] = "all"
-            st.caption("已按首帧编号选人，目标球员筛选暂不生效。")
-        elif not ids:
-            st.warning("首帧未检出球员，开始分析后将从全片自动筛选。")
+            st.warning(f"台网与球员预览失败，{exc}")
+            return frame, None, ()
+        cached = state.preview_cache = (signature, anchor, uuid4().hex)
+    _, anchor, revision = cached
+    image, ids, court = anchor
+    st.image(image, channels="BGR", width="stretch")
+    st.caption(f"台网置信度 {court.confidence:.0%}")
+    if court.table_bbox:
+        st.caption("台面范围 " + ", ".join(str(round(n)) for n in court.table_bbox))
+    chosen = st.multiselect("锁定当前帧球员编号（留空自动选人）", [str(n) for n in ids],
+                            max_selections=config.max_players, key=f"players-{revision}")
+    if not ids:
+        st.warning("当前帧未检出球员。可跳到其他帧，或由分析自动筛选。")
+    return frame, anchor, tuple(map(int, chosen))
+
+
+def _prepare_video(source, config, options, analyze):
+    from mtt.rally import scan_video_segments
+
+    state = st.session_state
+    videos = state.setdefault("video_info", {})
+    if source not in videos:
+        videos[source] = video_tools.probe_video(source)
+    clip = _clip_settings(source, videos[source])
+    st.header("2. 扫描机位与回合")
+    scan = st.button("一键扫描", disabled=clip is None)
+    recommend = st.button("预览推荐帧", disabled=clip is None)
+    if clip is None:
+        return None
+    caches = state.setdefault("scans", {})
+    scan_config = replace(clip, export_mode="compact", scene_mode="all_valid")
+    key = (source, scan_config)
+    if key not in caches and (scan or analyze or recommend):
+        with st.spinner("正在扫描镜头切换与回合…"):
+            caches[key] = (scan_video_segments(source, clip_config=scan_config), uuid4().hex)
+    if key not in caches:
+        st.caption("扫描后可查看跳过段、恢复回合并预览推荐帧。")
+        return None
+    result, token = caches[key]
+    selected = _show_scan(result, clip, token)
+    st.header("3. 预览与选人")
+    calibration = configure_court(config)
+    if calibration is None:
+        return None
+    config, table = calibration
+    frame, anchor, ids = _show_preview(source, result, clip, config, table, token, recommend)
+    if ids:
+        config = replace(config, preview_ids=ids)
+        options["target_players"] = "all"
+    options.update(table=table, clip_config=replace(clip, preview_sec=frame / result.video.fps,
+                                                    selected_rallies=selected),
+                   scan_result=result, preview_anchor=anchor)
     return config
 
 
 def main():
     st.set_page_config(page_title="MTT · 乒乓球动作分析", layout="wide")
     st.title("MTT · 乒乓球动作分析")
-    st.caption("建议固定侧面机位，让全身、持拍手和球台清晰入镜。球员按初始位置从左到右编号。")
     with st.sidebar:
         modes = {"CPU": "cpu", "GPU": "gpu", "API": "api", "混合": "hybrid"}
         mode = modes[st.selectbox("计算模式", list(modes))]
@@ -204,25 +477,30 @@ def main():
         upload = st.file_uploader("训练视频", type=["mp4"])
         choice = CHOICES[st.selectbox("对比方式", list(CHOICES))]
         reference = st.file_uploader("参考视频", type=["mp4"]) if choice == "video" else None
-        analyze = st.button("开始分析", type="primary",
-                            disabled=not upload or (choice == "video" and not reference))
         st.divider()
-        example = st.button("运行合成演示")
         st.caption("演示使用离线双人合成姿态，沿用选人和追踪开关。")
-    if upload and not example:
-        config = configure_court(upload, config, options)
-        if config is None:
-            return
-    if analyze or example:
-        st.session_state.pop("result", None)
-        try:
+    actions = st.columns([1, 1, 5])
+    analyze = actions[0].button("开始分析", type="primary",
+                                disabled=not upload or (choice == "video" and not reference))
+    example = actions[1].button("运行合成演示")
+    source = None
+    try:
+        if upload and not example:
+            source = _save_upload(upload, "training.mp4")
+            config = _prepare_video(source, config, options, analyze)
+            st.header("4. 分析与复盘")
+            if "result" not in st.session_state and not analyze:
+                st.caption("选择「开始分析」生成标注视频和逐拍报告。")
+        if example or (analyze and config is not None):
+            ref = _save_upload(reference, "reference.mp4") if reference and not example else None
             with st.spinner("正在分拍、对比并生成报告…"):
-                st.session_state.result = run_analysis(example, upload, choice, reference, config, options)
-        except (OSError, RuntimeError, ValueError, cv2.error) as exc:
-            st.error(f"分析失败，请检查输入视频与本地模型。{exc}")
-    if "result" in st.session_state:
+                st.session_state.result = run_analysis(example, source, choice, ref, config, options)
+                st.session_state.result_source = source
+    except (OSError, RuntimeError, ValueError, cv2.error) as exc:
+        st.error(f"处理失败，{exc}")
+    if "result" in st.session_state and st.session_state.get("result_source") == source:
         show_result(*st.session_state.result)
-    elif not (analyze or example):
+    elif not (upload or analyze or example):
         st.info("从侧栏上传 MP4，或运行合成演示查看双人对练。")
 
 
