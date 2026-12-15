@@ -11,12 +11,13 @@ from .models import (
     StrokeMetrics,
 )
 
+from .ball import BallDetector, register_ball_detector
 from .pipeline import analyze_video, demo, run_demo
 from .pose import PoseBackend, register_pose_backend
 
 __all__ = [
     "analyze_video", "demo", "run_demo", "PoseBackend", "register_pose_backend",
-    "AnalysisReport",
+    "AnalysisReport", "BallDetector", "register_ball_detector",
     "BallPoint", "BallTrack", "ComputeConfig", "PlayerReport",
     "ComparisonResult",
     "Landmark",

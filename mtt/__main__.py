@@ -7,7 +7,7 @@ import cv2
 
 from .pipeline import analyze_video, demo
 from .models import ComputeConfig
-from .ball import TableConfig
+from .ball import TableConfig, ball_backend_names
 from .reporting import overview
 
 
@@ -20,7 +20,12 @@ def main(argv=None):
     analyze.add_argument("video", type=Path)
     analyze.add_argument("--out", type=Path, default=Path("out"))
     analyze.add_argument("--compute-mode", choices=("cpu", "gpu", "api", "hybrid"), default="cpu")
-    analyze.add_argument("--gpu-weights", help="本地 YOLO Pose 权重路径")
+    analyze.add_argument("--gpu-weights", help="本地姿态权重，默认 models/yolo11m-pose.pt")
+    analyze.add_argument("--batch-size", type=int, default=16, help="批处理帧数，1 到 64")
+    analyze.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True)
+    analyze.add_argument("--pipeline", action=argparse.BooleanOptionalAction, default=True)
+    analyze.add_argument("--ball-backend", choices=("auto", *ball_backend_names()), default="auto")
+    analyze.add_argument("--ball-weights", help="本地 YOLO 检测或 TrackNet 权重")
     analyze.add_argument("--pose-device", choices=("auto", "cpu", "gpu"), default="auto")
     analyze.add_argument("--api-coach", action=argparse.BooleanOptionalAction, default=True)
     analyze.add_argument("--api-base-url", default=ComputeConfig.api_base_url)
@@ -44,6 +49,8 @@ def main(argv=None):
             report = demo(args.out, **options)
         else:
             config = ComputeConfig(mode=args.compute_mode, pose_device=args.pose_device,
+                                   batch_size=args.batch_size, use_fp16=args.fp16, use_pipeline=args.pipeline,
+                                   ball_backend=args.ball_backend, ball_weights=args.ball_weights,
                                    gpu_weights=args.gpu_weights, enable_api_coach=args.api_coach,
                                    api_base_url=args.api_base_url, api_model=args.api_model,
                                    api_key_env=args.api_key_env)

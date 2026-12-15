@@ -123,6 +123,12 @@ def overview(report):
     if "compute_mode" in info:
         lines.append(f"计算模式 {info['compute_mode']} · 姿态 {info['pose_device']} "
                      f"({info['backend']}) · 球追踪 {info['ball_device']}")
+    if "pose_fps" in info:
+        lines.append(f"{info['gpu_name'] or 'CPU'} · Batch {info['batch_size']} · "
+                     f"FP16 {'开' if info['fp16_active'] else '关'} · "
+                     f"流水线 {'开' if info['pipeline_active'] else '关'} · 球检测 {info['ball_backend']}")
+        lines.append(f"姿态推理 {info['pose_fps']:.1f} FPS · 处理 {info['total_fps']:.1f} FPS "
+                     f"· 耗时 {info['total_seconds']:.2f} 秒（含标注视频）")
     for key in ("pose_fallback", "ball_fallback"):
         if key in info:
             lines.append(info[key])

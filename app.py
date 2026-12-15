@@ -8,6 +8,7 @@ import streamlit as st
 
 from mtt.pipeline import analyze_video, demo
 from mtt.models import ComputeConfig
+from mtt.ball import ball_backend_names
 from mtt.reporting import LABELS, comparison_details, metric_table, overview
 from mtt.video import make_web_preview
 
@@ -105,12 +106,24 @@ def main():
     with st.sidebar:
         modes = {"CPU": "cpu", "GPU": "gpu", "API": "api", "混合": "hybrid"}
         mode = modes[st.selectbox("计算模式", list(modes))]
-        weights = st.text_input("本地 YOLO Pose 权重路径") if mode in ("gpu", "hybrid") else None
+        with st.expander("高级性能"):
+            gpu = mode in ("gpu", "hybrid")
+            batch_size = st.number_input("Batch 大小", 1, 64, 16, disabled=not gpu)
+            fp16 = st.checkbox("FP16 半精度", value=True, disabled=not gpu)
+            pipeline = st.checkbox("CPU/GPU 并行流水线", value=True)
+            weights = st.text_input("本地 YOLO Pose 权重路径", placeholder="models/yolo11m-pose.pt",
+                                    disabled=not gpu)
+            ball_backend = st.selectbox("球检测后端", ["auto", *ball_backend_names()], disabled=not gpu)
+            ball_weights = st.text_input("球检测权重路径", placeholder="本地 .pt 或 .onnx",
+                                         disabled=not gpu or ball_backend == "motion_cpu")
+            st.caption("未提供球权重时，自动模式使用 CPU 帧差检测。")
         cloud = False
         if mode in ("api", "hybrid"):
             cloud = st.checkbox("启用云端教练点评", value=True)
             st.caption("读取 OPENAI_API_KEY，仅发送逐拍指标、误差和球路摘要。")
-        config = ComputeConfig(mode=mode, gpu_weights=weights, enable_api_coach=cloud)
+        config = ComputeConfig(mode=mode, gpu_weights=weights.strip() or None, enable_api_coach=cloud,
+                               batch_size=batch_size, use_fp16=fp16, use_pipeline=pipeline,
+                               ball_backend=ball_backend if gpu else "auto", ball_weights=ball_weights.strip() or None)
         targets = {"全部": "all", "1 号": "1", "2 号": "2"}
         options = dict(target_players=targets[st.selectbox("目标球员", list(targets))],
                        track_ball=st.checkbox("球追踪", value=True),

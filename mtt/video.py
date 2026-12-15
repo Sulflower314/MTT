@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .runtime import run_pipeline
 from .models import MEDIAPIPE_LANDMARK_NAMES, PoseSequence
 
 BONES = ((11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23),
@@ -177,7 +178,7 @@ def _draw_ball(image, points, events, i, scale):
 
 
 def write_annotated_video(input_path, output_path, sequence, strokes, *,
-                          sequences=None, strokes_by_player=None, ball=None) -> Path:
+                          sequences=None, strokes_by_player=None, ball=None, use_pipeline=True) -> Path:
     path = Path(output_path)
     if path.resolve() == Path(input_path).resolve():
         raise ValueError("标注视频不能覆盖输入视频")
@@ -194,7 +195,8 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
     scale = min(w / 1050, h / 480)
     with _writer(path, sequence.fps, w, h) as writer:
         count = 0
-        for i, t, image in read_video(input_path):
+        def draw(item):
+            i, t, image = item
             if i >= len(sequence.frames) or image.shape[:2] != (h, w):
                 raise RuntimeError("视频与姿态序列不匹配")
             text = f"MTT   {t:05.2f}s"
@@ -208,8 +210,14 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
             for key, seq in sequences.items():
                 _draw_player(image, seq.frames[i], key, labels.get((key, i)), scale)
             _draw_ball(image, points, events, i, scale)
+            return image
+
+        def encode(image):
+            nonlocal count
             writer.write(image)
             count += 1
+
+        run_pipeline(read_video(input_path), draw, encode, use_pipeline)
         if count != len(sequence.frames):
             raise RuntimeError("视频帧数与姿态序列不一致")
     return path

@@ -1,24 +1,28 @@
-# MTT V2 架构与接口
+# MTT V2.1 架构与接口
 
 ## 数据流
 
 ```text
 CLI / Streamlit → pipeline.analyze_video
-  ├─ pose.scheduled_poses → tracker.PlayerTracker → 每人一个 PoseSequence
-  ├─ ball.track_ball → BallTrack
+  ├─ pose.scheduled_analysis → runtime.run_pipeline
+  │   ├─ 解码线程 → 有界帧队列
+  │   ├─ 主线程 → 批量姿态与可选 GPU 球检测 → 有界结果队列
+  │   └─ 消费线程 → PlayerTracker + 可选 CPU 球检测 + BallTracker
   ├─ 选中球员 → segment_strokes → refine_impacts → compute_stroke_metrics
   ├─ 同类参考拍或模板 → DTW → 规则建议 → 可选 coach_api
   └─ AnalysisReport → 标注 MP4、HTML、Markdown、JSON、分人 CSV 与 PNG
 ```
 
-视频按帧读取。姿态提取、可选球检测、最终标注分别顺序解码，内存中保留姿态、球心和特征。演示复用相同的关联、球检测、校核、比较和导出路径，姿态输入由合成器提供。训练与参考视频各自创建后端实例。
+训练和参考视频各自创建模型、滑窗和追踪器。正常分析只解码一次便可得到每人的 PoseSequence 和共享的 BallTrack。标注阶段再次解码，使用同一流水线完成解码、绘制和编码。演示使用已知合成姿态，单独调用 `track_ball` 提取球路。
+
+两个 FIFO 队列各容纳一批，解码器保留不足整批的末尾帧。主线程按批次推理，单个消费者核对帧号后依次更新关联和卡尔曼状态。正常结束发送哨兵，异常时取消事件与限时队列操作解除阻塞，等待工作线程退出并关闭生成器、视频句柄和模型。仅后端失败触发降级，重试从第 0 帧重建状态。`use_pipeline=False` 在当前线程顺序执行同样的函数，仍保留批量推理。切换批大小或精度可能导致模型浮点差异。
 
 ```python
 from mtt import ComputeConfig, analyze_video
 from mtt.ball import TableConfig
 
-config = ComputeConfig(mode="hybrid", pose_device="auto", ball_device="cpu",
-                       enable_api_coach=False, gpu_weights="models/pose.pt")
+config = ComputeConfig(mode="hybrid", batch_size=16, use_fp16=True, use_pipeline=True,
+                       enable_api_coach=False, ball_backend="auto")
 report = analyze_video("train.mp4", "out/session", compute_config=config,
                        target_players="1,2", enable_reid=True, track_ball=True,
                        table=TableConfig(net_x=640, net_top_y=390, table_y=440, length_px=900))
@@ -28,10 +32,14 @@ for player in report.players:
 
 ## 调度与后端
 
-- `models.ComputeConfig` 是不可变配置。CPU 和 API 默认使用本地 MediaPipe。GPU 和混合模式探测 torch、ultralytics、CUDA、onnxruntime 及其 CUDA provider。默认 GPU 适配器 `yolo_pose_gpu` 读取本地 COCO 17 点姿态权重。ONNX 探测供自定义后端使用。GPU 模式显式报错，混合模式失败后从头用 CPU 解码。报告 `metadata` 记录实际 `backend`、`pose_device`、`ball_device`、可选探测结果和回退说明。参考视频设备单列在 `reference_compute`。
+- `models.ComputeConfig` 是不可变配置。CPU 和 API 默认使用本地 MediaPipe。GPU 和混合模式探测 torch、ultralytics、CUDA、onnxruntime 及其 CUDA provider。默认 GPU 适配器 `yolo_pose_gpu` 读取本地 COCO 17 点姿态权重。默认本地权重为 `models/yolo11m-pose.pt`。GPU 模式显式报错，混合模式失败后从头用 CPU 解码。报告 `metadata` 记录实际 `backend`、`pose_device`、`ball_device`、可选探测结果和回退说明。参考视频设备单列在 `reference_compute`。
 - 用 `register_pose_backend(name, factory)` 注册。CPU 自定义后端通过 `backend=name` 指定，GPU 自定义后端通过 `ComputeConfig(gpu_backend=name, mode="gpu")` 指定。实例实现 `estimate(frame_bgr, timestamp_ms)`，接受 BGR 图和严格递增的整数毫秒，返回一个 `PoseFrame`、多人列表或 `None`。每个视频结束或异常退出时执行 `close()`。GPU 工厂在配置了权重时收到 `weights`。
 - `extract_players` 默认向 MediaPipe 传入 `num_poses=4`，返回编号到序列的映射。旧接口 `extract_pose_sequence` 返回首个序列。帧号从 0 开始，内部时间单位为秒。缺测帧用空关键点列表保持时间轴。无人时用内部编号 0 保存时间轴，报告的 `players` 为空。
-- `mtt.ball.BallDetector` 是结构化协议。检测器实现 `detect(image)`，按优先级返回像素球心 `[(x, y), ...]`。接入 TrackNet 或 YOLO 时向分析函数传入无参 `ball_detector_factory`，由适配器维护帧窗口。GPU 检测器声明 `device = "gpu"`。内置 `MotionDetector` 使用 CPU，显式指定 GPU 球检测但缺少插件时按模式报错或降级。
+- `BatchPoseBackend.estimate_batch(frames_bgr, timestamps_ms)` 可选，按输入顺序为每帧返回单人、多人或空结果。旧后端逐帧调用。YOLO 使用设备 0 和图像列表，每批一次预测。旧版半精度参数为 `half=True`，新版使用 `quantize=16`。按每幅原图尺寸归一化，最终时间取视频原始秒数。
+- `register_ball_detector(name, factory)` 注册无参工厂，或直接传 `ball_detector_factory` 覆盖。实例实现 `detect(image)`，返回按置信度排序的像素球心列表，可选 `detect_batch(images)` 返回逐帧列表。声明 `device="gpu"` 时在主线程检测，默认 CPU 在消费线程检测，均可提供 `close()`。
+- `auto` 将 ONNX、TorchScript 或文件名含 tracknet 的权重交给 TrackNet，其他 .pt 交给 YOLO。未配置、缺少 CUDA、自动选择失败时回退到 `motion_cpu`。YOLO 单类权重直接取框中心，多类模型按 sports ball 等类别、大小、长宽比和局部亮度过滤。
+- TrackNet 接收从旧到新的三帧 RGB，归一化至 [0, 1]，形状 N×9×H×W。默认 640×360，ONNX 静态尺寸优先，固定批次末尾重复填充后裁去。TorchScript .pt 必须含可执行网络，单独的 state_dict 需要先由原架构导出。前两帧返回空列表，跨批保留最近两帧。输出 N×H×W、N×1×H×W 或 N×3×H×W 概率图，最后一个通道对应当前帧。峰值低于 0.5 视为缺测，在主峰附近对半峰值以上像素求加权质心并还原到原图。
+- `metadata` 记录实际最大批次 `batch_size`、任一 GPU 后端的半精度状态 `fp16_active`、`pipeline_active`、`gpu_name`、`ball_backend`。未使用显卡时名称为 null。`pose_seconds` 累计姿态调用用时，`pose_fps` 仅统计这些调用。`analysis_seconds` 包含设备探测、模型初始化、重试、解码和追踪。`total_seconds` 截止到主片标注完成，`total_fps` 为主片帧数除以该耗时。
 
 ## 关联与缺测
 
@@ -58,4 +66,4 @@ for player in report.players:
 
 ## 回归测试
 
-`.venv\Scripts\python -m pytest -q` 使用项目内临时目录。原测试覆盖单人兼容、视频读写、模型空帧和 UI 上传。V2 测试覆盖交叉遮挡、外观、重入、选人、关节缺测、标定、球路、旋转、触拍、设备降级、模拟 API、双人报告与 Streamlit 切换。GPU 模拟和合成轨迹不提供真实硬件性能或实拍精度结论。
+`.venv\Scripts\python -m pytest -q` 使用项目内临时目录。原测试覆盖单人兼容、视频读写、模型空帧和 UI 上传。V2 测试覆盖交叉遮挡、外观、重入、选人、关节缺测、标定、球路、旋转、触拍、设备降级、模拟 API、双人报告与 Streamlit 切换。V2.1 另测批处理、降级、线程异常、串并行一致性和 UI 参数。CUDA 测试使用现有姿态权重、本地初始化的 YOLO 检测头和微型 TorchScript 网络，缺少相应条件时跳过。ONNX 会话模拟只核对接口。合成轨迹不能评估实拍精度。

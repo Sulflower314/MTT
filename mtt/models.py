@@ -16,8 +16,19 @@ class ComputeConfig:
     api_base_url: str = "https://api.openai.com/v1"
     api_model: str = "gpt-4o-mini"
     api_key_env: str = "OPENAI_API_KEY"
+    batch_size: int = 16
+    use_fp16: bool = True
+    use_pipeline: bool = True
+    ball_backend: str = "auto"
+    ball_weights: str | None = None
 
     def __post_init__(self):
+        if type(self.batch_size) is not int or not 1 <= self.batch_size <= 64:
+            raise ValueError("batch_size 必须为 1 到 64 的整数")
+        if self.ball_backend != "auto":
+            from .ball import ball_backend_names
+            if self.ball_backend not in ball_backend_names():
+                raise ValueError(f"未注册的球检测后端：{self.ball_backend}")
         if self.mode not in ("cpu", "gpu", "api", "hybrid"):
             raise ValueError("计算模式无效")
         for device in (self.pose_device, self.ball_device):

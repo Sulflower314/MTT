@@ -2,12 +2,15 @@
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
+from zipfile import BadZipFile, ZipFile
 
 import cv2
 import numpy as np
 
 from .models import BallPoint, BallTrack
+from .runtime import load_yolo, predict_yolo
 from .video import read_video
 
 
@@ -48,9 +51,15 @@ def _table_edge(image):
 
 
 class BallDetector(Protocol):
+    device: str
+
     def detect(self, image: np.ndarray) -> list[tuple[float, float]]:
         """返回本帧候选球心，按置信度降序排列。"""
         ...
+
+
+class BatchBallDetector(BallDetector, Protocol):
+    def detect_batch(self, images: list[np.ndarray]) -> list[list[tuple[float, float]]]: ...
 
 
 class MotionDetector:
@@ -86,6 +95,230 @@ class MotionDetector:
             score = circularity + .3*motion.mean() + .15*(orange[y:y+b, x:x+a].mean()/255)
             candidates.append((score, x+(a-1)/2, y+(b-1)/2))
         return [(x, y) for _, x, y in sorted(candidates, reverse=True)]
+
+
+def _weights(weights, label):
+    if not weights or not Path(weights).is_file():
+        raise RuntimeError(f"{label} 需要通过 ball_weights 指定本地球检测权重：{weights}")
+    return Path(weights)
+
+
+class YoloBallDetector:
+    device = "gpu"
+
+    def __init__(self, weights=None, use_fp16=True):
+        path = _weights(weights, "YOLO")
+        if path.suffix.lower() != ".pt":
+            raise RuntimeError("YOLO 球检测需要 .pt 权重")
+        self.model = load_yolo(path, "detect")
+        self.fp16_active = use_fp16
+        names = self.model.names
+        self.single = len(names) == 1
+        self.classes = [i for i, name in names.items()
+                        if self.single or name.lower() in ("sports ball", "ping pong ball", "table tennis ball")]
+        if not self.classes:
+            raise RuntimeError("请提供单类乒乓球或包含 sports ball 类别的 YOLO 检测权重")
+
+    def detect(self, image):
+        return self.detect_batch([image])[0]
+
+    def detect_batch(self, images):
+        if not images:
+            return []
+        results = predict_yolo(self.model, images, self.fp16_active, classes=self.classes)
+        if hasattr(self.model, "predictor"):
+            self.fp16_active = bool(self.model.predictor.model.fp16)
+        return [self._centers(image, result) for image, result in zip(images, results, strict=True)]
+
+    def _centers(self, image, result):
+        if result.boxes is None:
+            return []
+        h, w = image.shape[:2]
+        candidates = []
+        for row in result.boxes.data.cpu().numpy():
+            x, y, u, v, score, cls = map(float, row[:6])
+            if cls not in self.classes or not (0 <= x < u <= w and 0 <= y < v <= h):
+                continue
+            if not self.single:
+                if max(u-x, v-y) > max(12, min(w, h)*.06) or not .5 < (u-x)/(v-y) < 2:
+                    continue
+                crop = image[int(y):math.ceil(v), int(x):math.ceil(u)]
+                if (crop.max(axis=2) >= 175).mean() < .15:
+                    continue
+            candidates.append((score, (x+u)/2, (y+v)/2))
+        return [(x, y) for _, x, y in sorted(candidates, reverse=True)]
+
+    def close(self):
+        self.model = None
+
+
+def _peak(heat, image):
+    """只在主峰附近求加权质心，避免相距较远的多个亮点互相拉偏。"""
+    heat = heat.astype(np.float32, copy=False)
+    _, peak, _, (x, y) = cv2.minMaxLoc(heat)
+    if not math.isfinite(peak) or peak < .5:
+        return []
+    left, top = max(0, x-4), max(0, y-4)
+    patch = heat[top:y+5, left:x+5]
+    moments = cv2.moments(np.where(patch >= peak*.5, patch, 0))
+    cx = left + moments["m10"]/moments["m00"]
+    cy = top + moments["m01"]/moments["m00"]
+    h, w = image.shape[:2]
+    return [(cx*w/heat.shape[1], cy*h/heat.shape[0])]
+
+
+class TrackNetBallDetector:
+    """输入 N×9×H×W，依次为 t-2、t-1、t 的 RGB。输出当前帧概率图。"""
+    device = "gpu"
+
+    def __init__(self, weights=None, use_fp16=True, size=(640, 360)):
+        path = _weights(weights, "TrackNet")
+        self.size = size
+        self.tail = []
+        self.session = None
+        self.fixed_batch = None
+        if path.suffix.lower() == ".onnx":
+            try:
+                import onnxruntime as ort
+            except ImportError as exc:
+                raise RuntimeError("TrackNet ONNX 需要 onnxruntime-gpu") from exc
+
+            provider = "CUDAExecutionProvider"
+            if provider not in ort.get_available_providers():
+                raise RuntimeError("TrackNet ONNX 需要 onnxruntime-gpu 和 CUDAExecutionProvider")
+            self.session = ort.InferenceSession(str(path), providers=[provider])
+            if provider not in self.session.get_providers():
+                raise RuntimeError("TrackNet ONNX 未能启用 CUDAExecutionProvider")
+            self.session.disable_fallback()
+            inp, = self.session.get_inputs()
+            self.input_name = inp.name
+            n, c, h, w = inp.shape
+            if isinstance(c, int) and c != 9:
+                raise RuntimeError("TrackNet ONNX 必须接受 9 通道输入")
+            self.fixed_batch = n if isinstance(n, int) else None
+            self.size = (w if isinstance(w, int) else size[0], h if isinstance(h, int) else size[1])
+            self.fp16_active = inp.type == "tensor(float16)"
+            if self.fp16_active and not use_fp16:
+                raise RuntimeError("该 ONNX 模型要求 FP16 输入，请启用 FP16 或使用 FP32 模型")
+        else:
+            import torch
+
+            self.fp16_active = use_fp16
+            try:
+                self.model = torch.jit.load(str(path), map_location="cuda:0").eval()
+            except Exception as exc:
+                raise RuntimeError("TrackNet 需要导出的 TorchScript .pt 或 ONNX，不能直接使用参数字典") from exc
+            self.model = self.model.half() if use_fp16 else self.model.float()
+
+    def _predict(self, frames):
+        if self.session is not None:
+            rgb = frames[:, :, :, ::-1].transpose(0, 3, 1, 2)
+            windows = np.concatenate([rgb[:-2], rgb[1:-1], rgb[2:]], axis=1)
+            batch = np.ascontiguousarray(windows, dtype=np.float32)
+            batch /= 255
+            if self.fp16_active:
+                batch = batch.astype(np.float16)
+            step = self.fixed_batch or len(batch)
+            parts = []
+            for start in range(0, len(batch), step):
+                chunk = batch[start:start+step]
+                n = len(chunk)
+                if n < step:
+                    chunk = np.pad(chunk, ((0, step-n), (0, 0), (0, 0), (0, 0)), mode="edge")
+                parts.append(self.session.run(None, {self.input_name: chunk})[0][:n])
+            return np.concatenate(parts)
+        import torch
+
+        with torch.inference_mode():
+            # 批内共享相邻帧，窗口拼接和归一化在显卡上进行。
+            rgb = torch.from_numpy(frames).to("cuda:0").flip(3).permute(0, 3, 1, 2)
+            batch = torch.cat((rgb[:-2], rgb[1:-1], rgb[2:]), dim=1)
+            batch = batch.half() if self.fp16_active else batch.float()
+            output = self.model(batch.div_(255))
+            if isinstance(output, (list, tuple)):
+                output = output[0]
+            return output.cpu().numpy()
+
+    def detect(self, image):
+        return self.detect_batch([image])[0]
+
+    def detect_batch(self, images):
+        if not images:
+            return []
+        missing = 2 - len(self.tail)
+        frames = self.tail + [cv2.resize(im, self.size) for im in images]
+        self.tail = frames[-2:]
+        if len(frames) < 3:
+            return [[] for _ in images]
+        heat = self._predict(np.stack(frames))
+        if heat.ndim == 4 and heat.shape[1] in (1, 3):
+            heat = heat[:, -1]
+        if heat.ndim != 3 or len(heat) != len(frames)-2:
+            raise RuntimeError("TrackNet 输出应为 N×H×W 或 N×(1/3)×H×W 热力图")
+        return [[] for _ in range(missing)] + [_peak(m, im) for m, im in zip(heat, images[missing:])]
+
+    def close(self):
+        self.tail.clear()
+        self.session = self.model = None
+
+
+_DETECTORS = {}
+
+
+def register_ball_detector(name, factory):
+    if not name.strip() or name == "auto" or not callable(factory):
+        raise ValueError("请提供球检测器名称和工厂函数")
+    _DETECTORS[name] = factory
+
+
+def ball_backend_names():
+    return tuple(_DETECTORS)
+
+
+register_ball_detector("motion_cpu", MotionDetector)
+register_ball_detector("yolo_ball_gpu", YoloBallDetector)
+register_ball_detector("tracknet_gpu", TrackNetBallDetector)
+
+
+def _auto_backend(weights):
+    path = _weights(weights, "自动球检测")
+    if path.suffix.lower() in (".onnx", ".torchscript") or "tracknet" in path.stem.lower():
+        return "tracknet_gpu"
+    # TorchScript 也可以使用任意 .pt 文件名。仅读取归档目录，不反序列化权重。
+    try:
+        with ZipFile(path) as archive:
+            if any(name.endswith("/constants.pkl") for name in archive.namelist()):
+                return "tracknet_gpu"
+    except BadZipFile:
+        pass
+    return "yolo_ball_gpu"
+
+
+def create_detector(config, info, factory=None):
+    name = config.ball_backend
+    if factory is not None:
+        detector = factory()
+        name = type(detector).__name__
+    else:
+        if name == "auto":
+            if config.mode in ("cpu", "api") or config.ball_device == "cpu":
+                name = "motion_cpu"
+            elif not config.ball_weights:
+                name = "motion_cpu"
+                info["ball_fallback"] = "未指定 ball_weights，使用 CPU 帧差检测"
+            else:
+                name = _auto_backend(config.ball_weights)
+        if name in ("yolo_ball_gpu", "tracknet_gpu"):
+            _weights(config.ball_weights, name)
+            if config.mode in ("cpu", "api") or config.ball_device == "cpu":
+                raise RuntimeError("GPU 球检测需要 gpu 或 hybrid 模式及非 CPU 球设备")
+            if not info["gpu_status"]["cuda"]:
+                raise RuntimeError("球检测需要 CUDA")
+            detector = _DETECTORS[name](weights=config.ball_weights, use_fp16=config.use_fp16)
+        else:
+            detector = _DETECTORS[name]()
+    info.update(ball_backend=name, ball_device=getattr(detector, "device", "cpu"))
+    return detector
 
 
 class BallFilter:
@@ -138,17 +371,34 @@ class BallFilter:
         return BallPoint(i, float(x), float(y))
 
 
-def track_ball(path, sequence, table=None, detector=None):
-    w, h, fps = sequence.width, sequence.height, sequence.fps
-    detector = detector or MotionDetector()
-    points = []
-    for i, _, image in read_video(path):
-        if i == 0:
-            calibration = (table or TableConfig()).resolve(w, h, image)
-            tracker = BallFilter(w, 9.81 * calibration["length_px"] / 2.74 / fps**2)
-        point = tracker.update(i, detector.detect(image))
+class BallTracker:
+    def __init__(self, fps, table=None):
+        self.fps = fps
+        self.table = table or TableConfig()
+        self.points = []
+
+    def update(self, index, image, candidates):
+        if index == 0:
+            self.height, width = image.shape[:2]
+            self.calibration = self.table.resolve(width, self.height, image)
+            self.filter = BallFilter(width, 9.81 * self.calibration["length_px"] / 2.74 / self.fps**2)
+        point = self.filter.update(index, candidates)
         if point:
-            points.append(point)
+            self.points.append(point)
+
+    def finish(self):
+        return _confirmed_track(self.points, self.fps, self.height, self.calibration)
+
+
+def track_ball(path, sequence, table=None, detector=None):
+    tracker = BallTracker(sequence.fps, table)
+    detector = detector or MotionDetector()
+    for i, _, image in read_video(path):
+        tracker.update(i, image, detector.detect(image))
+    return tracker.finish()
+
+
+def _confirmed_track(points, fps, h, calibration):
     # 去除单帧闪烁及其外推，孤立噪点不进入球路统计。
     seen = {p.frame_index for p in points if not p.predicted}
     confirmed = {i for i in seen if i-1 in seen or i+1 in seen}
