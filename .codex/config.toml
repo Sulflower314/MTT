@@ -1,0 +1,6 @@
+[agents]
+max_concurrent_threads_per_session = 4
+
+[agents.sol_worker]
+description = "实现一个边界清楚的模块（代码+单元测试），由主控 agent 分派。"
+config_file = "agents/sol_worker.toml"
