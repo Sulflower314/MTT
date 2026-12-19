@@ -17,6 +17,43 @@ import numpy as np
 from .runtime import run_pipeline
 from .models import FrameSpan, MEDIAPIPE_LANDMARK_NAMES, PoseSequence, VideoInfo
 
+
+def _normalized_crop(crop_rect, width, height):
+    """Normalize an original-frame crop rectangle when the model helper exists."""
+    if crop_rect is None:
+        return None
+    try:
+        from .models import normalize_crop_rect
+    except ImportError:
+        normalize_crop_rect = None
+    if normalize_crop_rect is not None:
+        return normalize_crop_rect(crop_rect, width, height)
+    if len(crop_rect) != 4:
+        raise ValueError("裁剪区域须为 x1,y1,x2,y2")
+    x1, y1, x2, y2 = map(int, crop_rect)
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+        raise ValueError("裁剪区域超出视频画面")
+    if x2 - x1 < 64 or y2 - y1 < 64:
+        raise ValueError("裁剪区域最小为 64×64")
+    x2 -= (x2 - x1) % 2
+    y2 -= (y2 - y1) % 2
+    if x2 - x1 < 64 or y2 - y1 < 64:
+        raise ValueError("裁剪区域对齐后小于 64×64")
+    if x1 == 0 and y1 == 0 and x2 == width and y2 == height:
+        return None
+    return x1, y1, x2, y2
+
+
+def _crop_image(image, crop_rect):
+    if crop_rect is None:
+        return image
+    height, width = image.shape[:2]
+    rect = _normalized_crop(crop_rect, width, height)
+    if rect is None:
+        return image
+    x1, y1, x2, y2 = rect
+    return np.ascontiguousarray(image[y1:y2, x1:x2])
+
 _VIDEO_ENCODERS = {}
 _NVENC_RUNTIME = None
 _X264_RUNTIME = None
@@ -134,7 +171,7 @@ def _read_frames(cap, path, fps, indices):
         next_frame = index + 1
 
 
-def read_frame_at(path, frame_index=None, time_sec=None):
+def read_frame_at(path, frame_index=None, time_sec=None, *, crop_rect=None):
     """读取一帧 BGR 图。秒数定位到该时刻正在显示的帧。"""
     if frame_index is not None and time_sec is not None:
         raise ValueError("帧号和秒数只能指定一个")
@@ -153,10 +190,10 @@ def read_frame_at(path, frame_index=None, time_sec=None):
         ok, image = cap.retrieve() if ok else (False, None)
         if not ok or image is None:
             raise RuntimeError(f"无法解码第 {frame_index} 帧：{path}")
-        return image
+        return _crop_image(image, crop_rect)
 
 
-def read_frames_at(path, frame_indices):
+def read_frames_at(path, frame_indices, *, crop_rect=None):
     """一次打开视频，按升序读取指定帧并返回帧号到 BGR 图像的映射。"""
     indices = sorted(set(frame_indices))
     if not indices:
@@ -167,11 +204,12 @@ def read_frames_at(path, frame_indices):
         info = _video_info(cap)
         if any(index < 0 or index >= info.frame_count for index in indices):
             raise ValueError("帧号超出视频范围")
-        return {index: image for index, _, image in
+        return {index: _crop_image(image, crop_rect) for index, _, image in
                 _read_frames(cap, path, info.fps, indices)}
 
 
-def read_video_range(path, frame_span=None, end_frame=None, *, start_frame=None):
+def read_video_range(path, frame_span=None, end_frame=None, *, start_frame=None,
+                     crop_rect=None):
     """按原片半开区间读帧，支持 FrameSpan 或起止帧号。"""
     if start_frame is not None:
         if frame_span is not None:
@@ -181,10 +219,11 @@ def read_video_range(path, frame_span=None, end_frame=None, *, start_frame=None)
         frame_span = FrameSpan(frame_span, end_frame)
     elif end_frame is not None:
         raise ValueError("已有帧范围时无需再指定结束帧")
-    yield from read_video_spans(path, (frame_span,))
+    yield from read_video_spans(path, (frame_span,), crop_rect=crop_rect)
 
 
-def sample_video(path, start_frame=None, end_frame=None, sample_fps=6.0, *, frame_span=None):
+def sample_video(path, start_frame=None, end_frame=None, sample_fps=6.0, *, frame_span=None,
+                 crop_rect=None):
     """按目标帧率均匀采样，保留原片帧号和秒数。"""
     if not 0 < sample_fps < math.inf:
         raise ValueError("采样帧率须为有限正数")
@@ -202,10 +241,12 @@ def sample_video(path, start_frame=None, end_frame=None, sample_fps=6.0, *, fram
         count = max(1, math.ceil(len(frame_span) * (rate / info.fps)))
         # 每个取样点单独换算，避免固定整数步长造成累计漂移。
         indices = (frame_span.start_frame + round(n / rate * info.fps) for n in range(count))
-        yield from _read_frames(cap, path, info.fps, (i for i in indices if i < frame_span.end_frame))
+        for index, time_sec, image in _read_frames(
+                cap, path, info.fps, (i for i in indices if i < frame_span.end_frame)):
+            yield index, time_sec, _crop_image(image, crop_rect)
 
 
-def read_video_spans(path, spans):
+def read_video_spans(path, spans, *, crop_rect=None):
     """按顺序读原片选段，一次打开解码器，按间隔决定 grab 或 seek。"""
     spans = tuple(spans)
     if not spans:
@@ -217,10 +258,11 @@ def read_video_spans(path, spans):
         if spans[-1].end_frame > info.frame_count:
             raise ValueError("帧范围超出视频")
         indices = (i for span in spans for i in range(span.start_frame, span.end_frame))
-        yield from _read_frames(cap, path, info.fps, indices)
+        for index, time_sec, image in _read_frames(cap, path, info.fps, indices):
+            yield index, time_sec, _crop_image(image, crop_rect)
 
 
-def read_video(path):
+def read_video(path, *, crop_rect=None):
     with _capture(path) as cap:
         fps = _fps(cap)
         index = 0
@@ -230,7 +272,7 @@ def read_video(path):
                 if not index:
                     raise RuntimeError(f"视频没有可解码帧：{path}")
                 break
-            yield index, index / fps, image
+            yield index, index / fps, _crop_image(image, crop_rect)
             index += 1
 
 
@@ -487,6 +529,15 @@ def draw_court(image, court):
     if court.table_polygon:
         polygon = np.rint(court.table_polygon).astype(np.int32)
         cv2.polylines(image, [polygon], True, color, unit, cv2.LINE_AA)
+    net_polygon = getattr(court, "net_polygon", ())
+    if len(net_polygon) == 4:
+        net_quad = np.rint(net_polygon).astype(np.int32)
+        overlay = image.copy()
+        cv2.fillPoly(overlay, [net_quad], (235, 125, 55))
+        cv2.addWeighted(overlay, .22, image, .78, 0, image)
+        cv2.polylines(image, [net_quad], True, (235, 125, 55), unit, cv2.LINE_AA)
+        cv2.line(image, tuple(net_quad[0]), tuple(net_quad[1]), (255, 235, 150), unit + 1,
+                 cv2.LINE_AA)
     if len(court.net_posts) == 2:
         a, b = np.rint(court.net_posts).astype(np.int32)
         cv2.line(image, a, b, (85, 207, 255), unit+1, cv2.LINE_AA)
@@ -574,7 +625,7 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
                           sequences=None, strokes_by_player=None, ball=None, use_pipeline=True,
                           court=None, locked_players=(), timeline=None, export_mode="compact",
                           scenes=(), rallies=(), encoder_preference="auto",
-                          progress_callback=None) -> Path:
+                          progress_callback=None, crop_rect=None) -> Path:
     path = Path(output_path)
     if path.resolve() == Path(input_path).resolve():
         raise ValueError("标注视频不能覆盖输入视频")
@@ -582,19 +633,30 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
         raise ValueError("导出模式仅支持 compact、full")
     sequences = sequences or {1: sequence}
     scenes, rallies = tuple(scenes), tuple(rallies)
-    frames = read_video(input_path)
+    frames = read_video(input_path, crop_rect=crop_rect)
     w, h, fps = sequence.width, sequence.height, sequence.fps
+    if crop_rect is not None:
+        info = probe_video(input_path)
+        normalized = _normalized_crop(crop_rect, info.width, info.height)
+        if normalized is not None:
+            x1, y1, x2, y2 = normalized
+            w, h = x2 - x1, y2 - y1
     pose_count = output_count = len(sequence.frames)
     if timeline is not None:
         info = probe_video(input_path)
         w, h, fps = info.width, info.height, info.fps
+        if crop_rect is not None:
+            normalized = _normalized_crop(crop_rect, info.width, info.height)
+            if normalized is not None:
+                x1, y1, x2, y2 = normalized
+                w, h = x2 - x1, y2 - y1
         pose_count = timeline.frame_count
         if timeline.spans and timeline.spans[-1].end_frame > info.frame_count:
             raise ValueError("导出帧范围超出视频")
         if export_mode == "compact":
             if not pose_count:
                 raise ValueError("紧凑导出需要至少一帧")
-            frames = read_video_spans(input_path, timeline.spans)
+            frames = read_video_spans(input_path, timeline.spans, crop_rect=crop_rect)
             output_count = pose_count
         else:
             output_count = info.frame_count
@@ -679,13 +741,13 @@ def _is_h264_mp4(source):
         return False
 
 
-def make_web_preview(source, target):
+def make_web_preview(source, target, *, crop_rect=None):
     """Return H.264 MP4 directly, otherwise generate a lightweight VP8 preview."""
     source = Path(source)
-    if _is_h264_mp4(source):
+    if crop_rect is None and _is_h264_mp4(source):
         return source
     fps = video_fps(source)
-    frames = read_video(source)
+    frames = read_video(source, crop_rect=crop_rect)
     _, _, first = next(frames)
     h, w = first.shape[:2]
     ratio = min(1, 800 / max(w, h))

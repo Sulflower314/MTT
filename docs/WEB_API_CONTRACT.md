@@ -1,5 +1,21 @@
 # MTT V6 Web Studio 前后端接口契约（WEB_API_CONTRACT）
 
+## V7 裁剪与多帧标定
+
+视频播放器始终使用原片全画幅坐标。分析请求可在 `clip_config.crop_rect` 传入
+`[x1, y1, x2, y2]`，服务端校验边界并把宽高对齐到偶数，算法帧和导出视频均直接使用
+裁剪后的画布。`table_polygon`、`net_polygon`、球员框以及关键帧中的所有点仍使用原片像素，
+进入算法前统一减去裁剪框左上角。
+
+`POST /api/jobs/analyze` 可附带 `calibration_keyframes` 数组。每个元素包含
+`frame_index`、`time_sec`、可选 `scene_id`、`source`、有序四点 `table_polygon` 与
+`net_polygon`、`selected_player_ids`、`player_boxes` 和 `handedness`。台面点顺序固定为
+左远、右远、右近、左近，球网点顺序固定为网顶左、网顶右、网底右、网底左。固定机位的
+多个关键帧逐顶点取中位数，移动机位按最近帧选择。
+
+`POST /api/videos/{video_id}/preview-multi` 可在当前选区均匀抽取三帧，返回可直接放入
+`calibration_keyframes` 的预览记录。旧的单帧 `preview_anchor` 请求保持兼容。
+
 本文件为 `mtt/web/server.py`（后端）与 `mtt/web/static/`（前端单页工作台）的唯一精确 JSON / HTTP 契约。前后端必须严格按以下路径和字段名对齐。
 
 ## 1. 静态资源与首页

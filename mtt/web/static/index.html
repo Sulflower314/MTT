@@ -258,9 +258,20 @@
               <div class="cal-tool-group">
                 <div class="mini-segmented" id="canvasToolMode">
                   <button type="button" class="mini-seg active" data-tool="select">点选锁人</button>
-                  <button type="button" class="mini-seg" data-tool="roi">框选球台</button>
-                  <button type="button" class="mini-seg" data-tool="net">标定球网</button>
+                  <button type="button" class="mini-seg" data-tool="table4">四点标球台</button>
+                  <button type="button" class="mini-seg" data-tool="net4">四点标球网</button>
+                  <button type="button" class="mini-seg" data-tool="crop">裁剪画布</button>
+                  <button type="button" class="mini-seg legacy-tool" data-tool="roi">框选球台</button>
+                  <button type="button" class="mini-seg legacy-tool" data-tool="net">标定球网</button>
                 </div>
+                <div class="crop-presets" id="cropPresets" hidden>
+                  <button type="button" class="btn-ghost btn-xs" data-crop-preset="free">自由</button>
+                  <button type="button" class="btn-ghost btn-xs" data-crop-preset="16:9">16:9</button>
+                  <button type="button" class="btn-ghost btn-xs" data-crop-preset="4:3">4:3</button>
+                  <button type="button" class="btn-ghost btn-xs" data-crop-preset="reset">重置全画幅</button>
+                  <label class="crop-view-toggle"><input type="checkbox" id="cropFocusToggle" /> <span>放大仅看裁剪区</span></label>
+                </div>
+                <button type="button" class="btn-ghost btn-xs" id="undoCalibrationPointBtn" disabled>撤销上一点</button>
                 <button type="button" class="btn-ghost btn-sm" id="clearManualCalBtn" disabled>清除手动校正</button>
               </div>
 
@@ -270,6 +281,20 @@
               </div>
             </div>
           </div>
+
+          <section class="keyframe-panel" id="calibrationKeyframePanel" aria-label="多帧标定关键帧">
+            <div class="keyframe-head">
+              <div>
+                <div class="section-title">多帧标定关键帧</div>
+                <div class="section-hint">在当前时刻保存台网四点与锁人状态，分析时按机位融合</div>
+              </div>
+              <div class="keyframe-actions">
+                <button type="button" class="btn-secondary btn-xs" id="autoKeyframesBtn" disabled>自动抽 3 帧预标定</button>
+                <button type="button" class="btn-ghost-accent btn-xs" id="saveKeyframeBtn" disabled>+ 存入当前帧标定</button>
+              </div>
+            </div>
+            <div class="keyframe-rail" id="calibrationKeyframeRail"><div class="keyframe-empty">尚未保存关键帧</div></div>
+          </section>
 
           <!-- 剪辑台播放控制 + 双游标节选时间轴 + 回合扫描条带 -->
           <div class="timeline-deck">

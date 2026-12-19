@@ -26,6 +26,7 @@ def _clip_arguments(command, skip_mode):
     command.add_argument("--preset", choices=("doubles_training", "match", "solo_multiball"),
                          default="doubles_training")
     command.add_argument("--rallies", help="只选择这些回合编号，用逗号分隔")
+    command.add_argument("--crop", help="分析画布裁剪区域 x1,y1,x2,y2（原片像素）")
 
 
 def _clip_config(args):
@@ -41,9 +42,31 @@ def _clip_config(args):
         skip_mode = "off"
     elif args.auto_skip and skip_mode == "off":
         skip_mode = "smart"
-    return ClipConfig(**times, skip_mode=skip_mode, export_mode=args.export_mode,
-                      scene_mode=args.scene_mode, preset=args.preset, detect_scene_cuts=args.detect_scenes,
-                      selected_rallies=tuple(map(int, args.rallies.split(","))) if args.rallies is not None else None)
+    values = dict(**times, skip_mode=skip_mode, export_mode=args.export_mode,
+                  scene_mode=args.scene_mode, preset=args.preset, detect_scene_cuts=args.detect_scenes,
+                  selected_rallies=tuple(map(int, args.rallies.split(","))) if args.rallies is not None else None)
+    if getattr(args, "crop", None):
+        raw = args.crop.replace("，", ",").split(",")
+        if len(raw) != 4:
+            raise ValueError("--crop 须为 x1,y1,x2,y2")
+        values["crop_rect"] = tuple(int(round(float(item))) for item in raw)
+    allowed = set(ClipConfig.__dataclass_fields__)
+    return ClipConfig(**{key: value for key, value in values.items() if key in allowed})
+
+
+def _polygon_arg(value, name):
+    if not value:
+        return None
+    chunks = value.replace("；", ";").split(";")
+    if len(chunks) != 4:
+        raise ValueError(f"{name} 须为四个点，格式 x1,y1;x2,y2;x3,y3;x4,y4")
+    result = []
+    for chunk in chunks:
+        values = chunk.replace("，", ",").split(",")
+        if len(values) != 2:
+            raise ValueError(f"{name} 的每个点须为 x,y")
+        result.append((float(values[0]), float(values[1])))
+    return result
 
 
 def _print_scan(result, config):
@@ -119,6 +142,8 @@ def main(argv=None):
     analyze.add_argument("--preview-ids", help="按预览画面候选编号锁人，用逗号分隔")
     analyze.add_argument("--court-roi", type=float, nargs=4, metavar=("X1", "Y1", "X2", "Y2"),
                          help="台面左上、右下像素坐标")
+    analyze.add_argument("--table-polygon", help="球台有序四点，格式 x1,y1;x2,y2;x3,y3;x4,y4")
+    analyze.add_argument("--net-polygon", help="球网有序四点，格式 x1,y1;x2,y2;x3,y3;x4,y4")
     analyze.add_argument("--smooth-landmarks", action=argparse.BooleanOptionalAction, default=True)
     analyze.add_argument("--refine-pose", action=argparse.BooleanOptionalAction, default=False)
     analyze.add_argument("--ball-roi-zoom", action=argparse.BooleanOptionalAction, default=True)
@@ -198,6 +223,12 @@ def main(argv=None):
             table = TableConfig(args.net_x, args.net_top_y, args.table_y, args.table_length_px)
             callback = _terminal_progress if args.progress else None
             kwargs = dict(compute_config=config, table=table, clip_config=_clip_config(args), **options)
+            table_polygon = _polygon_arg(args.table_polygon, "--table-polygon")
+            net_polygon = _polygon_arg(args.net_polygon, "--net-polygon")
+            if table_polygon is not None:
+                kwargs["table_polygon"] = table_polygon
+            if net_polygon is not None:
+                kwargs["net_polygon"] = net_polygon
             if callback:
                 kwargs["progress_callback"] = callback
             report = analyze_video(args.video, args.out, args.ref, template=args.template, **kwargs)

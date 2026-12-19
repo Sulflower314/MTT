@@ -606,15 +606,29 @@ def _court_calibration(table, court, width, height, image):
         return (table or TableConfig()).resolve(width, height, image)
     table = table or TableConfig()
     length = None
+    polygon = getattr(court, "table_polygon", ()) if court is not None else ()
+    net_polygon = getattr(court, "net_polygon", ()) if court is not None else ()
+    if polygon and len(polygon) == 4:
+        points = np.asarray(polygon, dtype=np.float32)
+        edge_lengths = [np.linalg.norm(points[(i + 1) % 4] - points[i]) for i in range(4)]
+        length = max(edge_lengths[0], edge_lengths[2], edge_lengths[1], edge_lengths[3])
     if court.table_bbox and court.orientation == "side":
         x1, _, x2, _ = court.table_bbox
         if 0 < x1 < x2 < width-1:
             length = x2-x1
     top = court.net_top_y
     surface = table.table_y if table.table_y is not None else court.table_y
+    net_x = court.net_x
+    if net_polygon and len(net_polygon) == 4:
+        net_points = np.asarray(net_polygon, dtype=np.float32)
+        top = float(np.mean(net_points[:2, 1]))
+        surface = float(np.mean(net_points[2:, 1]))
+        net_x = float(np.mean(net_points[:2, 0]))
+        if length is None:
+            length = float(np.linalg.norm(net_points[1] - net_points[0]))
     if top is not None and (top < 0 or (surface is not None and top >= surface)):
         top = None
-    geometry = TableConfig(court.net_x if court.net_x and 0 < court.net_x < width else None,
+    geometry = TableConfig(net_x if net_x and 0 < net_x < width else None,
                            top, surface if surface and 0 < surface <= height else None, length)
     fields = {name: value if value is not None else getattr(geometry, name)
               for name, value in vars(table).items()}
@@ -627,6 +641,12 @@ def _court_calibration(table, court, width, height, image):
 
 
 def _net_line(court, calibration):
+    polygon = getattr(court, "net_polygon", ()) if court is not None else ()
+    if polygon and len(polygon) == 4:
+        (x, y), (u, v) = polygon[:2]
+        if abs(u - x) > 1 or abs(v - y) > 1:
+            dx, dy = u - x, v - y
+            return lambda a, b: ((a - x) * dy - (b - y) * dx) / max(1., math.hypot(dx, dy))
     if court is not None and court.orientation == "end" and len(court.net_posts) == 2:
         (x, y), (u, v) = court.net_posts
         if abs(u-x) > 1:
@@ -833,13 +853,21 @@ class _FlightPoint:
 class _FlightSearch:
     """每帧保留多个球路，按长度、折返和飞行弧线给关联评分。"""
 
-    def __init__(self, width, height, fps, calibration, net_line):
+    def __init__(self, width, height, fps, calibration, net_line, table_polygon=None):
         self.scale = min(width, height)
         self.table_y = calibration["table_y"]
         self.gravity = 9.81*calibration["length_px"]/2.74/fps**2
         self.speed = max(16., min(.26*self.scale, .36*calibration["length_px"])*30/fps)
         self.span = calibration["length_px"]
         self.net_line = net_line
+        self.table_polygon = None
+        if table_polygon and len(table_polygon) == 4:
+            candidate = np.asarray(table_polygon, dtype=np.float32)
+            # 自动矩形 ROI 只有窄台边信息，沿用旧的台面 y 判断。
+            slopes = [abs(candidate[(i + 1) % 4, 1] - candidate[i, 1])
+                      for i in (0, 2)]
+            if max(slopes) > .02 * max(width, height):
+                self.table_polygon = candidate
         self.active = []
         self.best = None
         self.rallies = []
@@ -981,7 +1009,10 @@ class _FlightSearch:
                 continue
             dx, dy = q.x-p.x, q.y-p.y
             ux, uy = r.x-q.x, r.y-q.y
-            if dy > 1 and uy < -1 and dx*ux >= 0 and abs(q.y-self.table_y) < .055*self.scale:
+            on_table = (self.table_polygon is None or len(self.table_polygon) < 4 or
+                        cv2.pointPolygonTest(self.table_polygon, (float(q.x), float(q.y)), False) >= 0)
+            if (on_table and dy > 1 and uy < -1 and dx*ux >= 0
+                    and abs(q.y-self.table_y) < .055*self.scale):
                 continue
             t = left/(left+right)
             smooth = p.x+(r.x-p.x)*t, p.y+(r.y-p.y)*t-self.gravity*left*right/2
@@ -1043,7 +1074,7 @@ def _distinct_frames(frames):
 
 
 def track_ball(path, sequence, table=None, detector=None, *, court=None, players=None,
-               config=None, info=None, frame_span=None, progress_callback=None):
+               config=None, info=None, frame_span=None, progress_callback=None, crop_rect=None):
     """使用调用方提供的检测器。省略检测器时沿用旧的 CPU 默认行为。"""
     detector = MotionDetector() if detector is None else detector
     config = config or ComputeConfig()
@@ -1057,10 +1088,13 @@ def track_ball(path, sequence, table=None, detector=None, *, court=None, players
     search = None
     if frame_span is not None:
         from .video import read_video_range
-        source = read_video_range(path, frame_span.start_frame, frame_span.end_frame)
+        source = (read_video_range(path, frame_span.start_frame, frame_span.end_frame)
+                  if crop_rect is None else
+                  read_video_range(path, frame_span.start_frame, frame_span.end_frame,
+                                   crop_rect=crop_rect))
         total_frames = len(frame_span) if progress_callback is not None else 0
     else:
-        source = read_video(path)
+        source = read_video(path) if crop_rect is None else read_video(path, crop_rect=crop_rect)
         total_frames = 0
         if progress_callback is not None:
             try:
@@ -1090,7 +1124,10 @@ def track_ball(path, sequence, table=None, detector=None, *, court=None, players
                     net_line = _net_line(court, calibration)
                     regions = _PlayerRegions(players, court, (w, h), net_line, sequence.fps)
                     filters = _CandidateFilter(_envelope(court, w, h, len(players)), regions, diagnostics)
-                    search = _FlightSearch(w, h, sequence.fps, calibration, net_line)
+                    table_polygon = (getattr(court, "table_polygon", None)
+                                     if getattr(court, "source", "") == "manual" else None)
+                    search = _FlightSearch(w, h, sequence.fps, calibration, net_line,
+                                           table_polygon)
                 if cpu_motion:
                     diagnostics.static_rejected += detector._static_rejected
                 else:
@@ -1129,7 +1166,9 @@ def track_ball(path, sequence, table=None, detector=None, *, court=None, players
         points, diagnostics.roi_recovered = search.finish(w, h)
         diagnostics.detected_frames = sum(not p.predicted for p in points)
         track = analyze_track(points, sequence.fps, h, calibration, net_line=net_line,
-                              event_gap=_MAX_MISSING+1)
+                              event_gap=_MAX_MISSING+1,
+                              table_polygon=(getattr(court, "table_polygon", None)
+                                             if getattr(court, "source", "") == "manual" else None))
         track.diagnostics = diagnostics
     if info is not None:
         info["ball_diagnostics"] = {**asdict(diagnostics), "detection_rate": diagnostics.detection_rate}
@@ -1151,7 +1190,8 @@ def _confirmed_track(points, fps, h, calibration):
     return analyze_track(points, fps, h, calibration)
 
 
-def analyze_track(points, fps, height, calibration, *, net_line=None, event_gap=1):
+def analyze_track(points, fps, height, calibration, *, net_line=None, event_gap=1,
+                  table_polygon=None):
     track = BallTrack(points=points, calibration=calibration)
     net, top = calibration["net_x"], calibration["net_top_y"]
     scale = 2.74 / calibration["length_px"]
@@ -1180,7 +1220,16 @@ def analyze_track(points, fps, height, calibration, *, net_line=None, event_gap=
         u, v = (c.x-b.x)/right, (c.y-b.y)/right
         if min(math.hypot(dx, dy), math.hypot(u, v)) < 1:
             continue
-        if dy > 1 and v < -1 and abs(b.y-calibration["table_y"]) < height*.055 and dx*u >= 0:
+        polygon = None
+        if table_polygon and len(table_polygon) == 4:
+            candidate = np.asarray(table_polygon, dtype=np.float32)
+            slopes = [abs(candidate[(i + 1) % 4, 1] - candidate[i, 1]) for i in (0, 2)]
+            if max(slopes) > .02 * max(height, calibration["length_px"]):
+                polygon = candidate
+        on_table = (polygon is None or
+                    cv2.pointPolygonTest(polygon, (float(b.x), float(b.y)), False) >= 0)
+        if (on_table and dy > 1 and v < -1
+                and abs(b.y-calibration["table_y"]) < height*.055 and dx*u >= 0):
             track.bounces.append(b.frame_index)
         elif dx*u < 0 and dx*u + dy*v < 0:
             track.turns.append(b.frame_index)

@@ -204,17 +204,22 @@ def _backend_errors(kind):
         raise kind(str(exc)) from exc
 
 
-def _clip_frames(path, span, fps):
+def _clip_frames(path, span, fps, crop_rect=None):
     from .video import read_video_range
 
-    with closing(read_video_range(path, span.start_frame, span.end_frame)) as source:
+    frames = (read_video_range(path, span.start_frame, span.end_frame) if crop_rect is None else
+              read_video_range(path, span.start_frame, span.end_frame, crop_rect=crop_rect))
+    with closing(frames) as source:
         for index, _, image in source:
             local = index - span.start_frame
             yield local, local / fps, image
 
 
-def _batches(path, size, span=None, fps=None):
-    with closing(read_video(path) if span is None else _clip_frames(path, span, fps)) as source:
+def _batches(path, size, span=None, fps=None, crop_rect=None):
+    frames = (read_video(path) if span is None and crop_rect is None else
+              read_video(path, crop_rect=crop_rect) if span is None else
+              _clip_frames(path, span, fps, crop_rect))
+    with closing(frames) as source:
         while batch := list(islice(source, size)):
             yield batch
 
@@ -229,7 +234,7 @@ def _detect(detector, images):
 
 
 def _stream(path, estimator, detector, config, info, table, enable_reid, face_hook, court,
-            frame_span=None, tracking_context=None, progress_callback=None):
+            frame_span=None, tracking_context=None, progress_callback=None, crop_rect=None):
     from .tracker import PlayerTracker, stable_sequences
 
     started = perf_counter()
@@ -305,7 +310,7 @@ def _stream(path, estimator, detector, config, info, table, enable_reid, face_ho
                                              else f"已处理 {current} 帧",
                                              current, total_frames, current_fps, eta))
 
-    run_pipeline(_batches(path, size, frame_span, fps), infer, consume, config.use_pipeline)
+    run_pipeline(_batches(path, size, frame_span, fps, crop_rect), infer, consume, config.use_pipeline)
     if frame_span is not None and len(history) != len(frame_span):
         raise RuntimeError("选区解码不完整，请检查源视频或缩短范围")
     info.update(pose_seconds=elapsed, pose_fps=len(history)/elapsed if elapsed else 0,
@@ -390,7 +395,7 @@ class InferenceSession(ExitStack):
 def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_hook=None,
                        track_ball=False, table=None, ball_detector_factory=None,
                        court: CourtGeometry | None = None, frame_span=None, session=None,
-                       tracking_context=None, progress_callback=None, **options):
+                       tracking_context=None, progress_callback=None, crop_rect=None, **options):
     start = perf_counter()
     gpu = config.mode in ("gpu", "hybrid") and config.pose_device != "cpu"
     if gpu or (track_ball and config.mode in ("gpu", "hybrid") and config.ball_device != "cpu"
@@ -428,7 +433,7 @@ def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_h
                         stack.callback(estimator.close)
                 result = _stream(path, estimator, detector, config, info, table, enable_reid,
                                  face_hook, court, frame_span, tracking_context,
-                                 progress_callback)
+                                 progress_callback, crop_rect)
                 active = gpu or info["ball_device"] == "gpu"
                 info.update(gpu_name=info.get("gpu_status", {}).get("gpu_name") if active else None,
                             fp16_active=bool((gpu and getattr(estimator, "fp16_active", False)) or
@@ -514,14 +519,17 @@ def _mapped_pose(original, refined, crop, width, height):
     return replace(original, landmarks=points)
 
 
-def refine_sequences(video_path, sequences: dict[int, PoseSequence], *, frame_span=None) -> dict[int, PoseSequence]:
+def refine_sequences(video_path, sequences: dict[int, PoseSequence], *, frame_span=None,
+                     crop_rect=None) -> dict[int, PoseSequence]:
     """在锁定球员的带边距裁切上逐帧运行 MediaPipe，并映射回原图。"""
     frames = {key: list(sequence.frames) for key, sequence in sequences.items()}
     if not any(frame.landmarks for poses in frames.values() for frame in poses):
         return dict(sequences)
     with ExitStack() as stack:
-        frames_in = (read_video(video_path) if frame_span is None else
-                     _clip_frames(video_path, frame_span, next(iter(sequences.values())).fps))
+        frames_in = (read_video(video_path) if frame_span is None and crop_rect is None else
+                     read_video(video_path, crop_rect=crop_rect) if frame_span is None else
+                     _clip_frames(video_path, frame_span, next(iter(sequences.values())).fps,
+                                  crop_rect))
         source = stack.enter_context(closing(frames_in))
         estimator = None
         for index, seconds, image in source:

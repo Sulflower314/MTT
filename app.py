@@ -298,13 +298,27 @@ def _clip_settings(source, info):
     export = cols[2].selectbox("导出模式", ["compact", "full"])
     primary = st.checkbox("仅主机位")
     detect = st.checkbox("检测镜头切换", value=True)
+    crop_text = st.text_input("裁剪画布 x1,y1,x2,y2（留空为全画幅）", value="")
+    crop_rect = None
+    if crop_text.strip():
+        try:
+            crop_values = crop_text.replace("，", ",").split(",")
+            if len(crop_values) != 4:
+                raise ValueError
+            crop_rect = tuple(int(round(float(value))) for value in crop_values)
+        except ValueError:
+            st.error("裁剪画布须填写 x1,y1,x2,y2 四个数字。")
+            return None
     error = state.get(error_key) or ("请至少选择一帧。" if start >= end else None)
     if error:
         st.error(error)
         return None
-    return ClipConfig(start_sec=start / info.fps, end_sec=end / info.fps,
-                      preset=preset, skip_mode=skip, export_mode=export, detect_scene_cuts=detect,
-                      scene_mode="primary_only" if primary else "all_valid")
+    values = dict(start_sec=start / info.fps, end_sec=end / info.fps,
+                  preset=preset, skip_mode=skip, export_mode=export, detect_scene_cuts=detect,
+                  scene_mode="primary_only" if primary else "all_valid")
+    if crop_rect is not None and "crop_rect" in ClipConfig.__dataclass_fields__:
+        values["crop_rect"] = crop_rect
+    return ClipConfig(**values)
 
 
 def _scan_strip(result, rallies, span):
@@ -475,8 +489,17 @@ def _show_preview(source, result, clip, config, table, token, recommend, passwor
     if cached is None or cached[0] != signature:
         try:
             with st.spinner("正在识别当前帧的台网与球员…"):
-                anchor = preview_players(source, frame_index=frame, scene_id=state[scene_key],
-                                         frame_span=scene_span, config=config, table=table)
+                preview_kwargs = dict(frame_index=frame, scene_id=state[scene_key],
+                                      frame_span=scene_span, config=config, table=table)
+                if getattr(clip, "crop_rect", None) is not None:
+                    preview_kwargs["crop_rect"] = clip.crop_rect
+                try:
+                    anchor = preview_players(source, **preview_kwargs)
+                except TypeError as exc:
+                    if "crop_rect" not in str(exc):
+                        raise
+                    preview_kwargs.pop("crop_rect", None)
+                    anchor = preview_players(source, **preview_kwargs)
         except (OSError, RuntimeError, ValueError, cv2.error) as exc:
             st.warning(f"台网与球员预览失败，{exc}")
             return frame, None, ()

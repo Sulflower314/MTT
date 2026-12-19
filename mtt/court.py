@@ -18,6 +18,62 @@ if TYPE_CHECKING:
 _UNIT_TABLE = np.float32(((0, 0), (1, 0), (1, 1), (0, 1)))
 
 
+def _polygon_area(points):
+    points = np.asarray(points, dtype=np.float32)
+    return abs(float(cv2.contourArea(points))) if len(points) >= 3 else 0.0
+
+
+def validate_polygon(points, name="多边形"):
+    """Validate the ordered four-corner polygon used by manual calibration."""
+    if points is None:
+        return None
+    if len(points) != 4:
+        raise ValueError(f"{name}必须包含有序四个点")
+    result = tuple((float(point[0]), float(point[1])) for point in points)
+    if not all(math.isfinite(value) for point in result for value in point):
+        raise ValueError(f"{name}坐标必须为有限数")
+    if _polygon_area(result) < 1e-3:
+        raise ValueError(f"{name}四点不能共线或退化")
+    # 相邻边不能穿过对角线，否则会形成蝴蝶结。
+    def cross(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    def intersects(a, b, c, d):
+        return (cross(a, b, c) * cross(a, b, d) < 0 and
+                cross(c, d, a) * cross(c, d, b) < 0)
+    if intersects(result[0], result[1], result[2], result[3]) or \
+            intersects(result[1], result[2], result[3], result[0]):
+        raise ValueError(f"{name}四点不能形成自交蝴蝶结")
+    return result
+
+
+def fuse_polygons(polygons):
+    """逐顶点中位数融合同一机位的有序四点标定。"""
+    valid = [validate_polygon(poly) for poly in polygons if poly]
+    if not valid:
+        return ()
+    return tuple(tuple(float(value) for value in np.median(np.asarray(valid)[:, index], axis=0))
+                 for index in range(4))
+
+
+def _net_polygon_from_posts(posts, table_y):
+    posts = np.asarray(posts, dtype=np.float32)
+    if posts.shape != (2, 2):
+        return ()
+    base = np.column_stack((posts[:, 0], np.full(2, float(table_y))))
+    return tuple(tuple(map(float, point)) for point in (posts[0], posts[1], base[1], base[0]))
+
+
+def _geometry_kwargs(net_polygon):
+    """Build optional CourtGeometry fields while keeping old model versions usable."""
+    try:
+        from dataclasses import fields
+        from .models import CourtGeometry
+        names = {field.name for field in fields(CourtGeometry)}
+    except (ImportError, TypeError):
+        names = set()
+    return {"net_polygon": list(net_polygon)} if "net_polygon" in names else {}
+
+
 @dataclass
 class _Surface:
     quad: np.ndarray
@@ -26,13 +82,23 @@ class _Surface:
     clipped: bool
 
 
-def _background(path, anchor_frame, frame_span):
+def _background(path, anchor_frame, frame_span, crop_rect=None):
     width = height = 0
     samples = []
     try:
         with _capture(path) as cap:
             info = _video_info(cap)
-            width, height = info.width, info.height
+            source_width, source_height = info.width, info.height
+            width, height = source_width, source_height
+            if crop_rect is not None:
+                try:
+                    from .models import normalize_crop_rect
+                    normalized = normalize_crop_rect(crop_rect, source_width, source_height)
+                except ImportError:
+                    normalized = crop_rect
+                if normalized is not None:
+                    cx1, cy1, cx2, cy2 = normalized
+                    width, height = cx2 - cx1, cy2 - cy1
             start = frame_span.start_frame if frame_span is not None else 0
             stop = min(frame_span.end_frame, info.frame_count) if frame_span is not None else info.frame_count
             if start >= stop:
@@ -51,6 +117,8 @@ def _background(path, anchor_frame, frame_span):
             for _, _, frame in _read_frames(cap, path, info.fps, indices):
                 if frame.ndim != 3 or frame.shape[2] != 3:
                     continue
+                if crop_rect is not None and normalized is not None:
+                    frame = np.ascontiguousarray(frame[cy1:cy2, cx1:cx2])
                 if samples and frame.shape[:2] != (height, width):
                     break
                 height, width = frame.shape[:2]
@@ -329,9 +397,33 @@ def _configuration(table, roi, width, height):
 
 def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
                  court_roi: Rect | None = None, *, anchor_frame: int | None = None,
-                 frame_span: FrameSpan | None = None) -> CourtGeometry:
+                 frame_span: FrameSpan | None = None, crop_rect=None,
+                 table_polygon=None, net_polygon=None) -> CourtGeometry:
     """返回原图像素布局。ROI 指定可见台面边界，标量校正单独覆盖网和台高。"""
-    background, width, height = _background(video_path, anchor_frame, frame_span)
+    background, width, height = _background(video_path, anchor_frame, frame_span, crop_rect)
+    if crop_rect is not None:
+        try:
+            from .models import normalize_crop_rect
+            with _capture(video_path) as capture:
+                source_info = _video_info(capture)
+            normalized_crop = normalize_crop_rect(crop_rect, source_info.width, source_info.height)
+        except ImportError:
+            normalized_crop = crop_rect
+        if normalized_crop is not None:
+            cx1, cy1, cx2, cy2 = normalized_crop
+            # _background reports the cropped dimensions. Manual points arrive
+            # in original-frame coordinates and are translated to the local canvas.
+            def local_points(points):
+                if points is None:
+                    return None
+                return [(float(x) - cx1, float(y) - cy1) for x, y in points]
+            table_polygon = local_points(table_polygon)
+            net_polygon = local_points(net_polygon)
+            if court_roi is not None:
+                x1, y1, x2, y2 = court_roi
+                court_roi = (x1 - cx1, y1 - cy1, x2 - cx1, y2 - cy1)
+    table_polygon = validate_polygon(table_polygon, "球台") if table_polygon is not None else None
+    net_polygon = validate_polygon(net_polygon, "球网") if net_polygon is not None else None
     manual, roi = _configuration(table, court_roi, width, height)
     if not width or not height:
         return CourtGeometry(width, height)
@@ -349,7 +441,22 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
 
     chosen = None
     best_score = 0.
+    manual_quad = np.asarray(table_polygon, dtype=np.float32) if table_polygon is not None else None
+    if manual_quad is not None:
+        # Explicit four-point calibration takes precedence over image detection.
+        quad = manual_quad.copy()
+        orientation = "side" if np.linalg.norm(quad[1] - quad[0]) >= \
+            np.linalg.norm(quad[3] - quad[0]) else "end"
+        center = (quad[0] + quad[1]) / 2
+        net_base = center.copy()
+        posts = np.float32((center, (quad[2] + quad[3]) / 2))
+        confidence = .95
+        source = "manual"
+    else:
+        quad = None
     for candidate in surfaces:
+        if manual_quad is not None:
+            break
         bounds = _bounds(candidate.quad)
         preference = 0.
         if roi is not None:
@@ -363,7 +470,9 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
         if score > best_score:
             chosen, best_score, layout = candidate, score, axes
 
-    if chosen is not None:
+    if manual_quad is not None:
+        pass
+    elif chosen is not None:
         _, quad, orientation, net_base, posts, net_score = layout
         confidence = min(.96, .26 + .78 * chosen.score + .14 * net_score)
         if chosen.clipped:
@@ -374,7 +483,12 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
         confidence = .18
 
     source = "auto" if chosen is not None else "fallback"
-    if roi is not None:
+    if manual_quad is not None:
+        source = "manual"
+    if manual_quad is not None:
+        # Keep the manually supplied four corners exactly as the user ordered them.
+        quad = manual_quad.copy()
+    elif roi is not None:
         old_box = _bounds(quad)
         scale = (roi[2:] - roi[:2]) / (old_box[2:] - old_box[:2])
         quad = (quad - old_box[:2]) * scale + roi[:2]
@@ -403,9 +517,17 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
         offset = float(np.clip(table_y - net_base[1], -quad[:, 1].min(), height - quad[:, 1].max()))
         quad[:, 1] += offset
         posts[:, 1] += offset
-    net_x = manual.get("net_x", float(net_base[0]))
+    if net_polygon is not None:
+        net_array = np.asarray(net_polygon, dtype=np.float32)
+        net_base = net_array[:2].mean(axis=0)
+        posts = net_array[:2].copy()
+        table_y = float(net_array[2:, 1].mean())
+        net_top = float(net_array[:2, 1].mean())
+        net_x = float(net_base[0])
+    else:
+        net_x = manual.get("net_x", float(net_base[0]))
+        net_top = manual.get("net_top_y", min(float(posts[:, 1].mean()), table_y - 1))
     posts[:, 0] += net_x - net_base[0]
-    net_top = manual.get("net_top_y", min(float(posts[:, 1].mean()), table_y - 1))
     net_top = float(np.clip(net_top, 0, height))
     posts[:, 1] += net_top - posts[:, 1].mean()
     if manual and (chosen is not None or len(manual) == 4):
@@ -432,8 +554,11 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
     def clip_points(points):
         return tuple(tuple(map(float, point)) for point in np.clip(points, 0, (width, height)))
 
+    effective_net_polygon = net_polygon if net_polygon is not None else _net_polygon_from_posts(posts, table_y)
+    effective_net_polygon = clip_points(effective_net_polygon) if effective_net_polygon else ()
     return CourtGeometry(width=width, height=height, table_polygon=clip_points(quad),
                          table_bbox=clip_rect(box), table_y=float(table_y), net_x=float(net_x),
                          net_top_y=net_top, net_posts=clip_points(posts), confidence=float(confidence),
                          orientation=orientation, player_zones=tuple(map(clip_rect, zones)),
-                         ball_envelope=clip_rect(envelope), source=source)
+                         ball_envelope=clip_rect(envelope), source=source,
+                         **_geometry_kwargs(effective_net_polygon))

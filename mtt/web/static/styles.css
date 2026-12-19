@@ -2777,3 +2777,133 @@ button:disabled {
     display: none;
   }
 }
+
+/* V7 canvas calibration controls */
+.legacy-tool {
+  display: none;
+}
+
+.crop-presets {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.crop-presets[hidden] {
+  display: none;
+}
+
+.crop-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.crop-view-toggle input {
+  accent-color: var(--accent);
+}
+
+.viewport-stage.crop-focus .calibration-svg {
+  filter: drop-shadow(0 0 20px rgba(245, 158, 11, 0.3));
+}
+
+.keyframe-panel {
+  padding: 12px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(9, 12, 16, 0.72);
+}
+
+.keyframe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.keyframe-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.keyframe-rail {
+  display: flex;
+  gap: 7px;
+  overflow-x: auto;
+  padding-top: 9px;
+  min-height: 34px;
+}
+
+.keyframe-empty {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.keyframe-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.keyframe-chip:hover,
+.keyframe-chip.active {
+  border-color: rgba(16, 185, 129, 0.52);
+  background: rgba(16, 185, 129, 0.1);
+  color: var(--text-primary);
+}
+
+.keyframe-index { color: var(--accent-bright); }
+.keyframe-time { color: var(--cyan-bright); }
+.keyframe-detail { font-size: 10.5px; }
+
+.keyframe-delete {
+  color: #FDA4AF;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.manual-point-handle,
+.crop-handle {
+  cursor: grab;
+}
+
+.manual-point-handle:active,
+.crop-handle:active {
+  cursor: grabbing;
+}
+
+.calibration-svg.mode-crop {
+  cursor: crosshair;
+}
+
+.trim-cal-anchor {
+  position: absolute;
+  top: -4px;
+  z-index: 8;
+  width: 11px;
+  height: 11px;
+  padding: 0;
+  border: 1px solid #071014;
+  background: var(--cyan-bright);
+  transform: translateX(-50%) rotate(45deg);
+  cursor: pointer;
+  box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.24);
+}
+
+.trim-cal-anchor:hover {
+  background: var(--accent-bright);
+}

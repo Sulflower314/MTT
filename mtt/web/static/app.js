@@ -96,9 +96,15 @@
     previewData: null,
     previewFrameIndex: null,
     selectedPlayerIds: new Set(),
-    canvasTool: 'select', // select | roi | net
+    canvasTool: 'select', // select | table4 | net4 | crop | roi | net
     manualCourtRoi: null, // [x1, y1, x2, y2]
     manualTable: { net_x: null, net_top_y: null, table_y: null },
+    tablePolygon: [],
+    netPolygon: [],
+    cropRect: null,
+    cropFocus: false,
+    calibrationKeyframes: [],
+    activeKeyframeIndex: null,
     drawingSession: null,
 
     // 配置选项
@@ -152,6 +158,8 @@
       'viewportHudTop', 'hudFilename', 'hudResolution', 'hudFps', 'hudFrames',
       'hudDuration', 'viewportModeHint',
       'detectPreviewBtn', 'apiCalibrateBtn', 'canvasToolMode', 'clearManualCalBtn',
+      'cropPresets', 'cropFocusToggle', 'undoCalibrationPointBtn',
+      'saveKeyframeBtn', 'autoKeyframesBtn', 'calibrationKeyframeRail',
       'playerLockPills', 'calibrationMetaText',
 
       'btnStepBackSec', 'btnStepBackFrame', 'btnPlayToggle', 'iconPlay', 'iconPause',
@@ -216,6 +224,30 @@
 
   function clamp(val, min, max) {
     return Math.min(max, Math.max(min, val));
+  }
+
+  function normalizeCropRectUi(rect) {
+    if (!Array.isArray(rect) || rect.length !== 4 || !state.video) return null;
+    const width = Number(state.video.width) || 0;
+    const height = Number(state.video.height) || 0;
+    let x1 = clamp(Math.round(Number(rect[0]) || 0), 0, width);
+    let y1 = clamp(Math.round(Number(rect[1]) || 0), 0, height);
+    let x2 = clamp(Math.round(Number(rect[2]) || 0), 0, width);
+    let y2 = clamp(Math.round(Number(rect[3]) || 0), 0, height);
+    if (x2 < x1) [x1, x2] = [x2, x1];
+    if (y2 < y1) [y1, y2] = [y2, y1];
+    if (x2 - x1 < 64 || y2 - y1 < 64) return null;
+    if ((x2 - x1) % 2) {
+      if (x2 < width) x2 += 1;
+      else if (x1 > 0) x1 -= 1;
+      else x2 -= 1;
+    }
+    if ((y2 - y1) % 2) {
+      if (y2 < height) y2 += 1;
+      else if (y1 > 0) y1 -= 1;
+      else y2 -= 1;
+    }
+    return [clamp(x1, 0, width), clamp(y1, 0, height), clamp(x2, 0, width), clamp(y2, 0, height)];
   }
 
   function formatTimecode(sec) {
@@ -507,6 +539,12 @@
     state.selectedPlayerIds.clear();
     state.manualCourtRoi = null;
     state.manualTable = { net_x: null, net_top_y: null, table_y: null };
+    state.tablePolygon = [];
+    state.netPolygon = [];
+    state.cropRect = null;
+    state.cropFocus = false;
+    state.calibrationKeyframes = [];
+    state.activeKeyframeIndex = null;
 
     // 绑定 Range 视频流
     dom.sourceVideo.src = meta.stream_url;
@@ -533,6 +571,9 @@
     dom.scanStrip.innerHTML = '';
     dom.rallyList.innerHTML = '';
     dom.playerLockPills.innerHTML = '';
+    dom.cropFocusToggle.checked = false;
+    dom.cropPresets.hidden = true;
+    renderKeyframes();
     dom.calibrationMetaText.textContent = '已载入原片，可点击识别当前帧台网与球员';
     dom.islandIdleStatus.textContent = `${meta.filename || '已载入'} · ${Number(meta.fps).toFixed(0)} FPS`;
 
@@ -548,6 +589,7 @@
 
     const videoControls = [
       dom.detectPreviewBtn, dom.apiCalibrateBtn, dom.clearManualCalBtn,
+      dom.undoCalibrationPointBtn, dom.saveKeyframeBtn, dom.autoKeyframesBtn,
       dom.btnStepBackSec, dom.btnStepBackFrame, dom.btnPlayToggle,
       dom.btnStepFwdFrame, dom.btnStepFwdSec,
       dom.btnSetIn, dom.btnSetOut, dom.btnPreviewRange, dom.btnResetRange,
@@ -903,6 +945,8 @@
     dom.calibrationSvg.classList.toggle('interactive', tool !== 'select');
     dom.calibrationSvg.classList.toggle('mode-roi', tool === 'roi');
     dom.calibrationSvg.classList.toggle('mode-net', tool === 'net');
+    dom.calibrationSvg.classList.toggle('mode-crop', tool === 'crop');
+    dom.cropPresets.hidden = tool !== 'crop';
 
     if (tool === 'roi') {
       dom.viewportModeHint.hidden = false;
@@ -910,9 +954,21 @@
     } else if (tool === 'net') {
       dom.viewportModeHint.hidden = false;
       dom.viewportModeHint.textContent = '标定球网模式：点击设定网顶，或从网顶竖直拖到台面同步标定网高与台面';
+    } else if (tool === 'table4') {
+      dom.viewportModeHint.hidden = false;
+      const tableNames = ['左远角（左上）', '右远角（右上）', '右近角（右下）', '左近角（左下）'];
+      dom.viewportModeHint.textContent = `四点标球台：第 ${Math.min(4, state.tablePolygon.length + 1)}/4 点：${tableNames[Math.min(3, state.tablePolygon.length)]}`;
+    } else if (tool === 'net4') {
+      dom.viewportModeHint.hidden = false;
+      const netNames = ['网顶左（远端）', '网顶右（近端）', '网底右（近端）', '网底左（远端）'];
+      dom.viewportModeHint.textContent = `四点标球网：第 ${Math.min(4, state.netPolygon.length + 1)}/4 点：${netNames[Math.min(3, state.netPolygon.length)]}`;
+    } else if (tool === 'crop') {
+      dom.viewportModeHint.hidden = false;
+      dom.viewportModeHint.textContent = '裁剪画布：拖出范围，可拖拽四角手柄调整，发送原片像素坐标';
     } else {
       dom.viewportModeHint.hidden = true;
     }
+    renderCalibrationSvg();
   }
 
   function renderCalibrationSvg() {
@@ -943,6 +999,11 @@
         parts.push(`<rect x="${x1}" y="${y1}" width="${Math.max(1, x2 - x1)}" height="${Math.max(1, y2 - y1)}" fill="rgba(16,185,129,0.12)" stroke="#10B981" stroke-width="${sw}" stroke-dasharray="${8 * scaleFactor},${5 * scaleFactor}" />`);
       }
 
+      if (Array.isArray(court.net_polygon) && court.net_polygon.length >= 3) {
+        const pts = court.net_polygon.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+        parts.push(`<polygon points="${pts}" fill="rgba(34,211,238,0.16)" stroke="#22D3EE" stroke-width="${sw}" />`);
+      }
+
       if (Array.isArray(court.net_line) && court.net_line.length === 2) {
         const [[nx1, ny1], [nx2, ny2]] = court.net_line;
         parts.push(`<line x1="${nx1}" y1="${ny1}" x2="${nx2}" y2="${ny2}" stroke="#22D3EE" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" />`);
@@ -952,6 +1013,46 @@
         const nyBot = court.table_y != null ? court.table_y : nyTop + vh * 0.12;
         parts.push(`<line x1="${court.net_x}" y1="${nyTop}" x2="${court.net_x}" y2="${nyBot}" stroke="#22D3EE" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" />`);
       }
+    }
+
+    // 1b. 手动有序四点台面与球网
+    const drawPolygon = (points, color, fill, name) => {
+      if (!Array.isArray(points) || points.length === 0) return;
+      const pts = points.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+      if (points.length >= 3) {
+        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${color}" stroke-width="${(2.8 * scaleFactor).toFixed(2)}" ${points.length < 4 ? 'stroke-dasharray="8,5"' : ''} />`);
+      } else if (points.length === 2) {
+        parts.push(`<line x1="${points[0][0]}" y1="${points[0][1]}" x2="${points[1][0]}" y2="${points[1][1]}" stroke="${color}" stroke-width="${(2.8 * scaleFactor).toFixed(2)}" />`);
+      }
+      points.forEach((p, i) => {
+        parts.push(`<g class="manual-point-handle" data-polygon="${name}" data-index="${i}"><circle cx="${p[0]}" cy="${p[1]}" r="${7 * scaleFactor}" fill="${color}" stroke="#071014" stroke-width="${1.5 * scaleFactor}" /><text x="${p[0]}" y="${p[1] + fontSize * 0.35}" text-anchor="middle" fill="#071014" font-size="${fontSize}" font-weight="700">${i + 1}</text></g>`);
+      });
+    };
+    drawPolygon(state.tablePolygon, '#10B981', 'rgba(16,185,129,0.2)', 'table');
+    drawPolygon(state.netPolygon, '#22D3EE', 'rgba(34,211,238,0.22)', 'net');
+
+    const activeDraft = state.drawingSession && state.drawingSession.kind === 'table4'
+      ? state.drawingSession.points : (state.drawingSession && state.drawingSession.kind === 'net4' ? state.drawingSession.points : null);
+    if (activeDraft) {
+      drawPolygon(activeDraft, state.drawingSession.kind === 'table4' ? '#10B981' : '#22D3EE', state.drawingSession.kind === 'table4' ? 'rgba(16,185,129,0.12)' : 'rgba(34,211,238,0.12)', state.drawingSession.kind === 'table4' ? 'table' : 'net');
+    }
+
+    if (state.cropRect) {
+      const [cx1, cy1, cx2, cy2] = state.cropRect;
+      const rw = Math.max(1, cx2 - cx1);
+      const rh = Math.max(1, cy2 - cy1);
+      const cropPct = Math.round((1 - (rw * rh) / Math.max(1, vw * vh)) * 100);
+      parts.push(`<path class="crop-shade" d="M0 0H${vw}V${vh}H0Z M${cx1} ${cy1}H${cx2}V${cy2}H${cx1}Z" fill="rgba(3,7,18,0.56)" fill-rule="evenodd" />`);
+      parts.push(`<rect class="crop-rect" x="${cx1}" y="${cy1}" width="${rw}" height="${rh}" fill="none" stroke="#F59E0B" stroke-width="${(2.4 * scaleFactor).toFixed(2)}" />`);
+      for (let i = 1; i < 3; i += 1) {
+        parts.push(`<line x1="${cx1 + rw * i / 3}" y1="${cy1}" x2="${cx1 + rw * i / 3}" y2="${cy2}" stroke="rgba(253,230,138,0.42)" stroke-width="${scaleFactor}" />`);
+        parts.push(`<line x1="${cx1}" y1="${cy1 + rh * i / 3}" x2="${cx2}" y2="${cy1 + rh * i / 3}" stroke="rgba(253,230,138,0.42)" stroke-width="${scaleFactor}" />`);
+      }
+      [[cx1, cy1], [cx2, cy1], [cx2, cy2], [cx1, cy2]].forEach((p, i) => {
+        parts.push(`<circle class="crop-handle" data-crop-handle="${i}" cx="${p[0]}" cy="${p[1]}" r="${7 * scaleFactor}" fill="#F59E0B" stroke="#071014" stroke-width="${1.5 * scaleFactor}" />`);
+      });
+      parts.push(`<rect x="${cx1}" y="${Math.max(0, cy1 - badgeH)}" width="${Math.round(220 * scaleFactor)}" height="${badgeH}" rx="${4 * scaleFactor}" fill="rgba(6,8,11,0.92)" stroke="#F59E0B" stroke-width="${scaleFactor}" />`);
+      parts.push(`<text x="${cx1 + padX}" y="${Math.max(badgeH * 0.72, cy1 - badgeH * 0.28)}" fill="#FDE68A" font-size="${fontSize}" font-family="JetBrains Mono, Consolas, monospace">${Math.floor(rw / 2) * 2} × ${Math.floor(rh / 2) * 2} · 裁去 ${cropPct}%</text>`);
     }
 
     // 2. 手动框选的球台 ROI（琥珀虚线）
@@ -1010,6 +1111,7 @@
 
     svg.innerHTML = parts.join('');
     renderCalibrationMeta();
+    updateCropFocusVisual();
   }
 
   function renderCalibrationMeta() {
@@ -1038,6 +1140,9 @@
       const ny = state.manualTable.net_top_y != null ? Math.round(state.manualTable.net_top_y) : '--';
       info.push(`手动球网 x=${nx} y=${ny}`);
     }
+    if (state.tablePolygon.length === 4) info.push('四点球台已标定');
+    if (state.netPolygon.length === 4) info.push('四点球网已标定');
+    if (state.cropRect) info.push(`裁剪 ${Math.round(state.cropRect[2] - state.cropRect[0])}×${Math.round(state.cropRect[3] - state.cropRect[1])}`);
     if (state.previewFrameIndex != null) {
       info.push(`锚定帧 F${state.previewFrameIndex}`);
     }
@@ -1051,6 +1156,121 @@
       state.selectedPlayerIds.add(pid);
     }
     renderCalibrationSvg();
+  }
+
+  function captureCalibrationKeyframe(timeSec = null, source = 'manual') {
+    if (!state.video) return;
+    const time = timeSec == null ? Number((dom.sourceVideo.currentTime || 0).toFixed(3)) : Number(timeSec.toFixed(3));
+    const frame = Math.round(time * (Number(state.video.fps) || 30));
+    const item = {
+      frame_index: frame,
+      time_sec: time,
+      scene_id: findSceneIdForFrame(frame),
+      source,
+      table_polygon: state.tablePolygon.map((p) => p.slice()),
+      net_polygon: state.netPolygon.map((p) => p.slice()),
+      selected_player_ids: Array.from(state.selectedPlayerIds).sort((a, b) => a - b),
+      player_boxes: {},
+      handedness: {},
+    };
+    (state.previewData && Array.isArray(state.previewData.players) ? state.previewData.players : []).forEach((p) => {
+      if (p.player_id == null) return;
+      if (Array.isArray(p.bbox)) item.player_boxes[p.player_id] = p.bbox.slice();
+      if (p.handedness) item.handedness[p.player_id] = p.handedness;
+    });
+    const same = state.calibrationKeyframes.findIndex((k) => Math.abs(k.time_sec - time) < 0.02);
+    if (same >= 0) state.calibrationKeyframes[same] = item;
+    else state.calibrationKeyframes.push(item);
+    state.calibrationKeyframes.sort((a, b) => a.time_sec - b.time_sec);
+    state.activeKeyframeIndex = state.calibrationKeyframes.findIndex((k) => k === item);
+    renderKeyframes();
+    showToast(`已保存第 ${state.activeKeyframeIndex + 1} 个标定关键帧`, 'success');
+  }
+
+  function restoreCalibrationKeyframe(index) {
+    const item = state.calibrationKeyframes[index];
+    if (!item) return;
+    state.activeKeyframeIndex = index;
+    state.tablePolygon = Array.isArray(item.table_polygon) ? item.table_polygon.map((p) => p.slice()) : [];
+    state.netPolygon = Array.isArray(item.net_polygon) ? item.net_polygon.map((p) => p.slice()) : [];
+    state.selectedPlayerIds = new Set(item.selected_player_ids || []);
+    if (dom.sourceVideo) seekSourceTo(item.time_sec);
+    renderCalibrationSvg();
+    renderKeyframes();
+  }
+
+  function renderKeyframes() {
+    if (!dom.calibrationKeyframeRail) return;
+    if (dom.trimTrack) dom.trimTrack.querySelectorAll('.trim-cal-anchor').forEach((el) => el.remove());
+    if (!state.calibrationKeyframes.length) {
+      dom.calibrationKeyframeRail.innerHTML = '<div class="keyframe-empty">尚未保存关键帧</div>';
+      return;
+    }
+    dom.calibrationKeyframeRail.innerHTML = state.calibrationKeyframes.map((k, i) => {
+      const detail = `${k.table_polygon.length === 4 ? '手动台' : ''}${k.net_polygon.length === 4 ? '网' : ''}${k.selected_player_ids.length ? `+${k.selected_player_ids.length}人` : ''}` || '预标定';
+      return `<button type="button" class="keyframe-chip ${i === state.activeKeyframeIndex ? 'active' : ''}" data-keyframe-index="${i}">
+        <span class="keyframe-index mono">#${i + 1}</span><span class="keyframe-time mono">${formatTimecode(k.time_sec).slice(0, 8)}</span><span class="keyframe-detail">${escapeHtml(detail)}</span><span class="keyframe-delete" data-keyframe-delete="${i}" aria-label="删除关键帧">×</span>
+      </button>`;
+    }).join('');
+    if (dom.trimTrack && state.video) {
+      const duration = Math.max(0.001, Number(state.video.duration_sec) || 1);
+      state.calibrationKeyframes.forEach((k, i) => {
+        const anchor = document.createElement('button');
+        anchor.type = 'button';
+        anchor.className = 'trim-cal-anchor';
+        anchor.style.left = `${clamp((k.time_sec / duration) * 100, 0, 100)}%`;
+        anchor.dataset.keyframeIndex = String(i);
+        anchor.title = `标定关键帧 #${i + 1} ${formatTimecode(k.time_sec)}`;
+        anchor.addEventListener('click', () => restoreCalibrationKeyframe(i));
+        dom.trimTrack.appendChild(anchor);
+      });
+    }
+  }
+
+  function applyCropPreset(preset) {
+    if (!state.video) return;
+    const w = Number(state.video.width) || 1920;
+    const h = Number(state.video.height) || 1080;
+    if (preset === 'reset') {
+      state.cropRect = null;
+      renderCalibrationSvg();
+      return;
+    }
+    let ratio = null;
+    if (preset === '16:9') ratio = 16 / 9;
+    if (preset === '4:3') ratio = 4 / 3;
+    if (!ratio) return;
+    const margin = 0.92;
+    let cw = w * margin;
+    let ch = cw / ratio;
+    if (ch > h * margin) { ch = h * margin; cw = ch * ratio; }
+    const x1 = (w - cw) / 2;
+    const y1 = (h - ch) / 2;
+    state.cropRect = normalizeCropRectUi([x1, y1, x1 + cw, y1 + ch]);
+    renderCalibrationSvg();
+    updateCropFocusVisual();
+  }
+
+  function updateCropFocusVisual() {
+    if (!dom.sourceVideo || !dom.calibrationSvg) return;
+    if (!state.cropFocus || !state.cropRect || !state.video) {
+      dom.sourceVideo.style.transform = '';
+      dom.sourceVideo.style.transformOrigin = '';
+      dom.calibrationSvg.style.transform = '';
+      dom.calibrationSvg.style.transformOrigin = '';
+      return;
+    }
+    const vw = Number(state.video.width) || 1;
+    const vh = Number(state.video.height) || 1;
+    const [x1, y1, x2, y2] = state.cropRect;
+    const rw = Math.max(64, x2 - x1);
+    const rh = Math.max(64, y2 - y1);
+    const scale = Math.min(vw / rw, vh / rh);
+    const origin = `${(((x1 + x2) / 2) / vw) * 100}% ${(((y1 + y2) / 2) / vh) * 100}%`;
+    [dom.sourceVideo, dom.calibrationSvg].forEach((el) => {
+      el.style.transformOrigin = origin;
+      el.style.transform = `scale(${Math.max(1, scale).toFixed(4)})`;
+    });
   }
 
   function bindCalibrationInteractions() {
@@ -1075,13 +1295,34 @@
     });
 
     dom.calibrationSvg.addEventListener('pointerdown', (e) => {
-      if (!state.video || state.canvasTool === 'select') return;
+      if (!state.video) return;
       e.preventDefault();
       const [x, y] = clientToVideoCoords(e.clientX, e.clientY);
       if (dom.calibrationSvg.setPointerCapture) {
         try { dom.calibrationSvg.setPointerCapture(e.pointerId); } catch {}
       }
-      if (state.canvasTool === 'roi') {
+      const pointHandle = e.target.closest ? e.target.closest('.manual-point-handle') : null;
+      if (pointHandle) {
+        state.drawingSession = {
+          kind: 'edit-point',
+          polygon: pointHandle.dataset.polygon,
+          index: Number(pointHandle.dataset.index),
+        };
+      } else if (state.canvasTool === 'crop') {
+        const cropHandle = e.target.closest ? e.target.closest('.crop-handle') : null;
+        if (cropHandle && state.cropRect) {
+          state.drawingSession = { kind: 'edit-crop', handle: Number(cropHandle.dataset.cropHandle) };
+        } else if (e.target.closest && e.target.closest('.crop-rect') && state.cropRect) {
+          state.drawingSession = { kind: 'move-crop', startX: x, startY: y, origin: state.cropRect.slice() };
+        } else {
+          state.drawingSession = { kind: 'crop', startX: x, startY: y, rect: [x, y, x + 2, y + 2] };
+        }
+      } else if (state.canvasTool === 'table4' || state.canvasTool === 'net4') {
+        const key = state.canvasTool === 'table4' ? 'tablePolygon' : 'netPolygon';
+        if (state[key].length >= 4) state[key] = [];
+        state.drawingSession = { kind: state.canvasTool, points: state[key].slice(0, 4) };
+        state.drawingSession.points.push([x, y]);
+      } else if (state.canvasTool === 'roi') {
         state.drawingSession = { kind: 'roi', startX: x, startY: y, rect: [x, y, x + 2, y + 2] };
       } else if (state.canvasTool === 'net') {
         state.drawingSession = {
@@ -1097,7 +1338,37 @@
     dom.calibrationSvg.addEventListener('pointermove', (e) => {
       if (!state.drawingSession) return;
       const [x, y] = clientToVideoCoords(e.clientX, e.clientY);
-      if (state.drawingSession.kind === 'roi') {
+      if (state.drawingSession.kind === 'edit-point') {
+        const key = state.drawingSession.polygon === 'table' ? 'tablePolygon' : 'netPolygon';
+        if (state[key][state.drawingSession.index]) state[key][state.drawingSession.index] = [x, y];
+      } else if (state.drawingSession.kind === 'edit-crop') {
+        const rect = state.cropRect ? state.cropRect.slice() : null;
+        if (rect) {
+          const h = state.drawingSession.handle;
+          if (h === 0) { rect[0] = Math.min(x, rect[2] - 64); rect[1] = Math.min(y, rect[3] - 64); }
+          if (h === 1) { rect[2] = Math.max(x, rect[0] + 64); rect[1] = Math.min(y, rect[3] - 64); }
+          if (h === 2) { rect[2] = Math.max(x, rect[0] + 64); rect[3] = Math.max(y, rect[1] + 64); }
+          if (h === 3) { rect[0] = Math.min(x, rect[2] - 64); rect[3] = Math.max(y, rect[1] + 64); }
+          state.cropRect = normalizeCropRectUi(rect);
+        }
+      } else if (state.drawingSession.kind === 'move-crop') {
+        const origin = state.drawingSession.origin;
+        const dx = x - state.drawingSession.startX;
+        const dy = y - state.drawingSession.startY;
+        const w = origin[2] - origin[0];
+        const h = origin[3] - origin[1];
+        const nx = clamp(origin[0] + dx, 0, (Number(state.video.width) || 0) - w);
+        const ny = clamp(origin[1] + dy, 0, (Number(state.video.height) || 0) - h);
+        state.cropRect = normalizeCropRectUi([nx, ny, nx + w, ny + h]);
+      } else if (state.drawingSession.kind === 'crop') {
+        const x1 = Math.min(state.drawingSession.startX, x);
+        const y1 = Math.min(state.drawingSession.startY, y);
+        const x2 = Math.max(state.drawingSession.startX, x);
+        const y2 = Math.max(state.drawingSession.startY, y);
+        state.drawingSession.rect = [x1, y1, x2, y2];
+      } else if (state.drawingSession.kind === 'table4' || state.drawingSession.kind === 'net4') {
+        // 四点标定使用点击落点，移动时仅刷新当前提示
+      } else if (state.drawingSession.kind === 'roi') {
         const x1 = Math.min(state.drawingSession.startX, x);
         const y1 = Math.min(state.drawingSession.startY, y);
         const x2 = Math.max(state.drawingSession.startX, x);
@@ -1118,7 +1389,27 @@
       if (!state.drawingSession) return;
       const sess = state.drawingSession;
       state.drawingSession = null;
-      if (sess.kind === 'roi') {
+      if (sess.kind === 'edit-point') {
+        renderCalibrationSvg();
+      } else if (sess.kind === 'edit-crop') {
+        renderCalibrationSvg();
+      } else if (sess.kind === 'move-crop') {
+        renderCalibrationSvg();
+      } else if (sess.kind === 'crop') {
+        const rect = normalizeCropRectUi(sess.rect);
+        if (rect && rect[2] - rect[0] >= 64 && rect[3] - rect[1] >= 64) {
+          state.cropRect = rect;
+          showToast('已更新裁剪画布范围', 'success');
+        }
+        renderCalibrationSvg();
+      } else if (sess.kind === 'table4' || sess.kind === 'net4') {
+        const key = sess.kind === 'table4' ? 'tablePolygon' : 'netPolygon';
+        const points = sess.points.slice(0, 4).map((p) => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]);
+        state[key] = points;
+        if (points.length === 4) showToast(sess.kind === 'table4' ? '已完成四点球台标定' : '已完成四点球网标定', 'success');
+        renderCalibrationSvg();
+        setCanvasTool(points.length === 4 ? 'select' : sess.kind);
+      } else if (sess.kind === 'roi') {
         const [x1, y1, x2, y2] = sess.rect;
         if (x2 - x1 >= 12 && y2 - y1 >= 12) {
           state.manualCourtRoi = [
@@ -1147,8 +1438,75 @@
     dom.clearManualCalBtn.addEventListener('click', () => {
       state.manualCourtRoi = null;
       state.manualTable = { net_x: null, net_top_y: null, table_y: null };
+      state.tablePolygon = [];
+      state.netPolygon = [];
+      state.cropRect = null;
       renderCalibrationSvg();
       showToast('已清除手动球台与球网校正', 'info');
+    });
+
+    dom.undoCalibrationPointBtn.addEventListener('click', () => {
+      if (state.canvasTool === 'table4' && state.tablePolygon.length) state.tablePolygon.pop();
+      else if (state.canvasTool === 'net4' && state.netPolygon.length) state.netPolygon.pop();
+      else if (state.drawingSession && (state.drawingSession.kind === 'table4' || state.drawingSession.kind === 'net4')) state.drawingSession.points.pop();
+      renderCalibrationSvg();
+      setCanvasTool(state.canvasTool);
+    });
+
+    dom.cropPresets.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-crop-preset]');
+      if (btn) applyCropPreset(btn.dataset.cropPreset);
+    });
+    dom.cropFocusToggle.addEventListener('change', () => {
+      state.cropFocus = dom.cropFocusToggle.checked;
+      dom.viewportStage.classList.toggle('crop-focus', state.cropFocus && Boolean(state.cropRect));
+      updateCropFocusVisual();
+    });
+    dom.saveKeyframeBtn.addEventListener('click', () => captureCalibrationKeyframe());
+    dom.autoKeyframesBtn.addEventListener('click', async () => {
+      if (!state.video) return;
+      const start = state.trimStart;
+      const end = state.trimEnd > start ? state.trimEnd : Number(state.video.duration_sec) || start;
+      const slots = [start, start + (end - start) * 0.5, end];
+      try {
+        const res = await apiJson(`/api/videos/${encodeURIComponent(state.video.video_id)}/preview-multi`, {
+          method: 'POST',
+          body: JSON.stringify({ start_sec: start, end_sec: end, times_sec: slots, frame_indices: slots.map((time) => Math.round(time * (Number(state.video.fps) || 30))), use_api_calibration: false, crop_rect: state.cropRect }),
+        });
+        const items = Array.isArray(res.keyframes) ? res.keyframes : (Array.isArray(res) ? res : []);
+        if (items.length) {
+          state.calibrationKeyframes = items.map((k) => ({
+            frame_index: k.frame_index || 0,
+            time_sec: Number(k.time_sec) || 0,
+            scene_id: k.scene_id == null ? null : k.scene_id,
+            source: k.source || 'local',
+            table_polygon: Array.isArray(k.table_polygon) ? k.table_polygon : [],
+            net_polygon: Array.isArray(k.net_polygon) ? k.net_polygon : [],
+            selected_player_ids: k.selected_player_ids || [],
+            player_boxes: k.player_boxes || {},
+            handedness: k.handedness || {},
+          }));
+          renderKeyframes();
+          showToast(`已自动生成 ${items.length} 个预标定关键帧`, 'success');
+          return;
+        }
+      } catch (err) {
+        // 后端未提供批量接口时，仍保留均匀时间槽供用户继续微调
+      }
+      slots.forEach((time) => captureCalibrationKeyframe(time, 'local'));
+      showToast('已按选区保存 3 个预标定关键帧', 'success');
+    });
+    dom.calibrationKeyframeRail.addEventListener('click', (e) => {
+      const del = e.target.closest('[data-keyframe-delete]');
+      if (del) {
+        const index = Number(del.dataset.keyframeDelete);
+        state.calibrationKeyframes.splice(index, 1);
+        state.activeKeyframeIndex = null;
+        renderKeyframes();
+        return;
+      }
+      const chip = e.target.closest('[data-keyframe-index]');
+      if (chip) restoreCalibrationKeyframe(Number(chip.dataset.keyframeIndex));
     });
 
     dom.detectPreviewBtn.addEventListener('click', () => requestFramePreview(false));
@@ -1203,6 +1561,9 @@
         end_sec: Number(state.trimEnd.toFixed(3)),
         use_api_calibration: Boolean(useApi),
         court_roi: state.manualCourtRoi,
+        crop_rect: state.cropRect,
+        table_polygon: state.tablePolygon,
+        net_polygon: state.netPolygon,
         table: {
           net_x: state.manualTable.net_x,
           net_top_y: state.manualTable.net_top_y,
@@ -1223,6 +1584,12 @@
 
       state.previewData = res;
       state.previewFrameIndex = res.frame_index != null ? res.frame_index : frameIndex;
+      if (res.court && Array.isArray(res.court.table_polygon) && res.court.table_polygon.length >= 4 && !state.tablePolygon.length) {
+        state.tablePolygon = res.court.table_polygon.slice(0, 4).map((p) => p.slice());
+      }
+      if (res.court && Array.isArray(res.court.net_polygon) && res.court.net_polygon.length >= 4 && !state.netPolygon.length) {
+        state.netPolygon = res.court.net_polygon.slice(0, 4).map((p) => p.slice());
+      }
       state.selectedPlayerIds.clear();
       if (Array.isArray(res.players)) {
         res.players.forEach((p) => state.selectedPlayerIds.add(p.player_id));
@@ -1342,6 +1709,7 @@
       export_mode: dom.selectExportMode.value,
       scene_mode: dom.chkPrimaryOnly.checked ? 'primary_only' : 'all_valid',
       detect_scene_cuts: dom.chkDetectCuts.checked,
+      crop_rect: state.cropRect,
     };
     if (includeSelectedRallies) {
       cfg.preview_sec = state.video ? Number((dom.sourceVideo.currentTime || state.trimStart).toFixed(3)) : null;
@@ -1362,6 +1730,10 @@
       enable_reid: dom.chkEnableReid.checked,
       selected_player_ids: selectedIds,
       preview_frame_index: state.previewFrameIndex != null ? state.previewFrameIndex : getCurrentSourceFrame(),
+      crop_rect: state.cropRect,
+      table_polygon: state.tablePolygon,
+      net_polygon: state.netPolygon,
+      calibration_keyframes: state.calibrationKeyframes,
       table: {
         net_x: state.manualTable.net_x,
         net_top_y: state.manualTable.net_top_y,

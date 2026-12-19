@@ -1,6 +1,7 @@
 """训练视频、参考视频与离线演示共用的分析流程。"""
 
 import math
+import copy
 from bisect import bisect_right
 from collections import defaultdict
 from contextlib import contextmanager
@@ -22,8 +23,10 @@ from .models import (AnalysisReport, BallDiagnostics, BallTrack, ClipConfig, Com
                      skipped_idle_seconds)
 from .pose import refine_sequences, scheduled_analysis
 from .smoothing import smooth_sequence
-from .tracker import (PlayerTracker, TrackingIdentities, _geometry, parse_players, preview_players,
-                      stable_sequences)
+from .tracker import (PlayerTracker, TrackingIdentities, _geometry, fuse_keyframe_polygons,
+                      keyframe_geometry_at,
+                      merge_keyframe_player_anchors, parse_players, preview_players,
+                      stable_sequences, translate_polygon, translate_rect)
 from .reporting import build_analysis_report, export_report
 from .segmentation import SegmentationConfig, refine_impacts, segment_strokes
 from .video import make_synthetic_video, probe_video, read_video, video_encoder, write_annotated_video
@@ -114,7 +117,7 @@ def _player_report(number, sequence, strokes, metrics, references, template):
 def _finish(path, out_dir, sequences, info, config, target_players, ball, started,
             court, reference=None, ref_ball=None, *, measured=None, timeline=None,
             clip_summary=None, scenes=(), rallies=(), stage_timings=None, warnings=(),
-            progress_callback=None):
+            progress_callback=None, crop_rect=None):
     requested = parse_players(target_players)
     if requested and set(requested) - sequences.keys():
         raise ValueError(f"未检测到指定球员，可用编号为 {sorted(k for k in sequences if k)}")
@@ -187,7 +190,8 @@ def _finish(path, out_dir, sequences, info, config, target_players, ball, starte
                                           court=court, locked_players=info.get("locked_players", ()),
                                           use_pipeline=config.use_pipeline,
                                           encoder_preference=config.encoder_preference,
-                                          progress_callback=export_callback, **scope)
+                                          progress_callback=export_callback, crop_rect=crop_rect,
+                                          **scope)
         report.output_files["annotated_video"] = str(annotated)
         info["video_encoder"] = video_encoder(annotated) or "unknown"
         report.metadata["video_encoder"] = info["video_encoder"]
@@ -200,7 +204,7 @@ def _finish(path, out_dir, sequences, info, config, target_players, ball, starte
 
 
 def _ball_pass(path, sequences, court, table, config, info, factory, span, session, fallback,
-               progress_callback=None):
+               progress_callback=None, crop_rect=None):
     if (config.mode in ("gpu", "hybrid") and config.ball_device != "cpu"
             and "gpu_status" not in info and config.ball_backend != "motion_cpu"):
         info["gpu_status"] = session.status()
@@ -216,7 +220,7 @@ def _ball_pass(path, sequences, court, table, config, info, factory, span, sessi
             raise RuntimeError("GPU 球检测需要本地球权重或 GPU 检测器")
         return detect_ball(path, first, table, detector, court=court, players=sequences,
                            config=settings, info=info, frame_span=span,
-                           progress_callback=progress_callback)
+                           progress_callback=progress_callback, crop_rect=crop_rect)
 
     if not fallback:
         try:
@@ -247,9 +251,11 @@ def _analyze_clip(path, config, backend, info, court, *, enable_reid, track_ball
                   ball_detector_factory, session, span, context, timings, fallback,
                   pose_progress_callback=None, ball_progress_callback=None, **options):
     start = perf_counter()
+    crop_rect = options.pop("crop_rect", None)
     with _timed(timings, "pose"):
         schedule_options = dict(court=court, enable_reid=enable_reid, frame_span=span,
-                                session=session, tracking_context=context, **options)
+                                session=session, tracking_context=context,
+                                crop_rect=crop_rect, **options)
         if pose_progress_callback is not None:
             schedule_options["progress_callback"] = pose_progress_callback
         sequences, _ = scheduled_analysis(path, config, backend, info, **schedule_options)
@@ -257,7 +263,8 @@ def _analyze_clip(path, config, backend, info, court, *, enable_reid, track_ball
         raise ValueError("首帧未检测到所选编号，请重新预览并选择球员")
     if config.refine_pose:
         with _timed(timings, "refine"):
-            sequences = refine_sequences(path, sequences, frame_span=span)
+            sequences = refine_sequences(path, sequences, frame_span=span,
+                                         crop_rect=crop_rect)
     if config.smooth_landmarks:
         with _timed(timings, "smooth"):
             sequences = {k: smooth_sequence(s, beta=4 / _pose_scale(s)**2) for k, s in sequences.items()}
@@ -265,7 +272,7 @@ def _analyze_clip(path, config, backend, info, court, *, enable_reid, track_ball
     if track_ball:
         with _timed(timings, "ball"):
             ball = _ball_pass(path, sequences, court, table, config, info, ball_detector_factory,
-                              span, session, fallback, ball_progress_callback)
+                              span, session, fallback, ball_progress_callback, crop_rect)
     info["analysis_seconds"] = perf_counter() - start
     return sequences, ball
 
@@ -370,6 +377,103 @@ def _clip_plan(scan, clip, bounds):
 
 def _is_realtime(scene):
     return scene.kind == "playing"
+
+
+def _keyframes_for_scene(keyframes, scene):
+    """返回属于机位的标定帧，未填写 scene_id 的帧沿用当前机位。"""
+    return [item for item in (keyframes or [])
+            if getattr(item, "scene_id", None) in (None, scene.scene_id)]
+
+
+def fuse_calibration_keyframes(keyframes, *, scene_id=None, moving=False):
+    """公开的多帧台网融合入口，供 Web 和批处理复用。"""
+    return fuse_keyframe_polygons(keyframes, scene_id=scene_id, moving=moving)
+
+
+def _apply_keyframe_geometry(court, keyframes, scene, frame_index=None):
+    if court is None or not keyframes:
+        return court
+    if scene.kind == "moving" and frame_index is not None:
+        fused = keyframe_geometry_at(keyframes, frame_index, scene_id=scene.scene_id)
+    else:
+        fused = fuse_keyframe_polygons(keyframes, scene_id=scene.scene_id,
+                                       moving=scene.kind == "moving")
+    if isinstance(fused, list):
+        fused = fused[0] if fused else {}
+    if not fused:
+        return court
+    result = copy.copy(court)
+    for name in ("table_polygon", "net_polygon"):
+        value = fused.get(name)
+        if value:
+            try:
+                setattr(result, name, tuple(value))
+            except (AttributeError, TypeError):
+                pass
+    polygon = fused.get("table_polygon")
+    if polygon:
+        xs, ys = zip(*polygon)
+        result.table_bbox = (min(xs), min(ys), max(xs), max(ys))
+        result.table_y = max(ys)
+        result.ball_envelope = (min(xs), min(ys), max(xs), max(ys))
+    net = fused.get("net_polygon")
+    if net:
+        result.net_posts = (tuple(net[0]), tuple(net[3]))
+        result.net_x = sum(point[0] for point in net[:2]) / 2
+        result.net_top_y = sum(point[1] for point in net[:2]) / 2
+        result.table_y = sum(point[1] for point in net[2:]) / 2
+    return result
+
+
+def apply_crop_to_court(court, crop_rect):
+    """将原片标定几何转换到裁剪后局部画布。"""
+    if court is None or crop_rect is None:
+        return court
+    cx1, cy1, cx2, cy2 = crop_rect
+    result = copy.copy(court)
+    result.width, result.height = int(cx2 - cx1), int(cy2 - cy1)
+    for name in ("table_polygon", "net_polygon"):
+        points = getattr(result, name, ()) or ()
+        if points:
+            setattr(result, name, tuple(translate_polygon(points, crop_rect,
+                                                         result.width, result.height)))
+    for name in ("table_bbox", "ball_envelope"):
+        value = translate_rect(getattr(result, name, None), crop_rect, result.width, result.height)
+        setattr(result, name, value)
+    for name in ("net_posts",):
+        points = getattr(result, name, ()) or ()
+        if points:
+            setattr(result, name, tuple(translate_polygon(points, crop_rect,
+                                                         result.width, result.height)))
+    for name in ("net_x",):
+        value = getattr(result, name, None)
+        if value is not None:
+            setattr(result, name, float(value - cx1))
+    for name in ("table_y", "net_top_y"):
+        value = getattr(result, name, None)
+        if value is not None:
+            setattr(result, name, float(value - cy1))
+    zones = []
+    for zone in getattr(result, "player_zones", ()) or ():
+        value = translate_rect(zone, crop_rect, result.width, result.height)
+        if value:
+            zones.append(value)
+    result.player_zones = tuple(zones)
+    return result
+
+
+def _apply_crop_to_table(table, crop_rect):
+    if table is None or crop_rect is None:
+        return table
+    cx1, cy1, _, _ = crop_rect
+    values = vars(table).copy()
+    if values.get("net_x") is not None:
+        values["net_x"] -= cx1
+    if values.get("net_top_y") is not None:
+        values["net_top_y"] -= crop_rect[1]
+    if values.get("table_y") is not None:
+        values["table_y"] -= crop_rect[1]
+    return TableConfig(**values)
 
 
 def _nearest_span(spans, frame):
@@ -582,6 +686,7 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                   template="auto", *, compute_config=None, target_players="all",
                   enable_reid=False, track_ball=True, table=None, ball_detector_factory=None,
                   clip_config=None, scan_result=None, preview_anchor=None,
+                  calibration_keyframes=None,
                   progress_callback=None, **pose_options) -> AnalysisReport:
     if template not in ("auto", "forehand", "backhand"):
         raise ValueError("模板仅支持 auto、forehand 或 backhand")
@@ -604,6 +709,8 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
     emit(ProgressUpdate(0.0, "准备分析", "开始分析视频", 0, 0, 0.0, None))
     legacy_selection = clip_config is None and scan_result is None and preview_anchor is None
     clip = clip_config or ClipConfig(skip_mode="smart" if scan_result is not None else "off")
+    calibration_keyframes = list(calibration_keyframes or ())
+    crop_rect = getattr(clip, "crop_rect", None)
     info = dict(template=template, enable_reid=enable_reid, smooth_landmarks=config.smooth_landmarks,
                 refine_pose=config.refine_pose, preview_ids=config.preview_ids, max_players=config.max_players,
                 pose_device="off", backend=backend, ball_device="off", ball_backend="off",
@@ -612,6 +719,12 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
     timings = dict.fromkeys(("scan", "court", "preview", "pose", "refine", "smooth", "ball", "metrics"), 0.)
     with _timed(timings, "scan"):
         video = probe_video(video_path)
+        if crop_rect is not None:
+            from .models import normalize_crop_rect
+            crop_rect = normalize_crop_rect(crop_rect, video.width, video.height)
+            if crop_rect != getattr(clip, "crop_rect", None):
+                clip = replace(clip, crop_rect=crop_rect)
+        info["crop_rect"] = crop_rect
         bounds = clip.frame_span(video)
         scan_callback = None
         if progress_callback is not None:
@@ -626,6 +739,9 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
     if not segments:
         warnings.append("所选范围内没有保留的回合")
     fps = video.fps
+    analysis_video = (replace(video, width=int(crop_rect[2] - crop_rect[0]),
+                              height=int(crop_rect[3] - crop_rect[1]))
+                      if crop_rect is not None else video)
     primary = next((s for s in scenes if s.is_primary), scenes[0] if scenes else None)
     anchor_scene = None
     anchor_frame = (preview_anchor.frame_index if preview_anchor is not None
@@ -657,6 +773,9 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
             scene.court, scene_anchors[scene.scene_id], config = _scene_calibration(
                 video_path, scene, config, kept, frame, preview_anchor if scene is anchor_scene else None,
                 scene_table, manual_roi, scope, warnings, progress_callback=emit)
+            scene.court = _apply_keyframe_geometry(
+                scene.court, _keyframes_for_scene(calibration_keyframes, scene), scene, frame)
+            scene.court = apply_crop_to_court(scene.court, crop_rect)
             scene.has_table = scene.court.source != "fallback" and scene.court.table_bbox is not None
             scene.table_confidence = scene.court.confidence
     emit(ProgressUpdate(18.0, "台网与球员锚点标定", "台网与球员锚点标定完成", 0, 0, 0.0, None))
@@ -690,6 +809,24 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                                     and scene_anchors[s.scene_id].ids), None)
         identities = (TrackingIdentities(tracking_anchor, config.preview_ids)
                       if tracking_anchor is not None or len(segments) > 1 else None)
+        if calibration_keyframes:
+            if identities is None:
+                identities = TrackingIdentities(tracking_anchor, config.preview_ids)
+            selected_ids = sorted({int(number) for item in calibration_keyframes
+                                   for number in (getattr(item, "selected_player_ids", ()) or ())})
+            merged = merge_keyframe_player_anchors(calibration_keyframes)
+            for number, profile in merged["clothing"].items():
+                if hasattr(profile, "upper"):
+                    identities.templates[number] = (profile.upper, profile.lower)
+            for number, center in merged["centers"].items():
+                for scene in scenes:
+                    if scene.court is not None and scene.court.width and scene.court.height:
+                        identities.positions[scene.scene_id, number] = (
+                            center[0] / scene.court.width, center[1] / scene.court.height)
+            if selected_ids and not identities.selected:
+                identities.selected = tuple(selected_ids)
+            identities.next_id = max([identities.next_id, *identities.templates.keys(),
+                                      *selected_ids], default=0) + 1
         order = list(range(len(segments)))
         if tracking_anchor is not None:
             tracked_frame = tracking_anchor.frame_index
@@ -742,8 +879,10 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                                     "GPU/CPU 球路追踪", update.message,
                                     current, pose_total, fps_value, eta))
             players, ball = _analyze_clip(video_path, segment_config, backend, current, scene.court,
-                                          table=table if scene is calibration_scene else None,
+                                          table=_apply_crop_to_table(table, crop_rect)
+                                          if scene is calibration_scene else None,
                                           span=decode_span, context=context,
+                                          crop_rect=crop_rect,
                                           pose_progress_callback=clip_pose_progress if progress_callback is not None else None,
                                           ball_progress_callback=clip_ball_progress if progress_callback is not None else None,
                                           **options)
@@ -793,7 +932,7 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                     first_impacts[rally] = min(first_impacts.get(rally, impact), impact)
             results[index] = players, ball, strokes, metrics
         _classify_segments(segments, results, rallies, first_impacts)
-        sequences, ball, measured = _combine_segments(video, segments, results, scenes, rallies)
+        sequences, ball, measured = _combine_segments(analysis_video, segments, results, scenes, rallies)
     emit(ProgressUpdate(75.0, "分拍与技术识别", "指标、DTW 与技术识别完成", pose_total, pose_total, 0.0, None))
     if config.enable_api_stroke_refiner:
         with _timed(timings, "api_stroke_refiner"):
@@ -825,7 +964,7 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
     report = _finish(video_path, out_dir, sequences, info, config, target_players, ball, started,
                    court, reference, ref_ball, measured=measured, timeline=timeline, clip_summary=summary,
                    scenes=scenes, rallies=rallies, stage_timings=timings, warnings=warnings,
-                   progress_callback=progress_callback)
+                   progress_callback=progress_callback, crop_rect=crop_rect)
     emit(ProgressUpdate(97.0, "报告与图表生成完成", "报告与图表已生成", pose_total, pose_total, 0.0, None))
     emit(ProgressUpdate(100.0, "报告与图表生成完成", "分析完成", pose_total, pose_total, 0.0, 0.0))
     return report
@@ -913,7 +1052,7 @@ def demo(out_dir="out_demo", *, target_players="all", enable_reid=False, track_b
             if track_ball else None)
     emit(ProgressUpdate(75.0, "分拍与技术识别", "技术识别完成", 90, 90, 0.0, None))
     report = _finish(source, out_dir, sequences, info, ComputeConfig(), target_players, ball, started, court,
-                     progress_callback=progress_callback)
+                           progress_callback=progress_callback, crop_rect=info.get("crop_rect"))
     emit(ProgressUpdate(97.0, "报告与图表生成完成", "报告与图表已生成", 90, 90, 0.0, None))
     emit(ProgressUpdate(100.0, "报告与图表生成完成", "演示分析完成", 90, 90, 0.0, 0.0))
     return report

@@ -1,5 +1,21 @@
 # MTT V6 架构与接口
 
+## V7 坐标与标定约定
+
+`ClipConfig.crop_rect` 使用原片像素的半开矩形 `(x1, y1, x2, y2)`。`normalize_crop_rect`
+负责边界检查、最小 64×64 检查和偶数宽高对齐。解码得到的每帧在进入姿态、追球和标注前
+直接切片为连续数组，不生成中间 MP4。手动台面、球网四点和球员框也以原片坐标保存，应用
+裁剪时减去 `(x1, y1)` 并裁到局部画布。
+
+`CourtGeometry.table_polygon` 和 `net_polygon` 都是有序四点。台面顺序为左远、右远、右近、
+左近，球网顺序为网顶左、网顶右、网底右、网底左。台面区域优先使用多边形判断弹台，球网
+顶边、底边和网高由四点推导。自动、本地和 API 标定结果也会补齐四点球网多边形。
+
+`CalibrationKeyframe` 保存帧号、时间、机位、来源、台网四点和多帧球员锚点。固定机位的
+同类手动标定按对应顶点取中位数，移动机位按时间分段使用最近关键帧，跨切镜头按 `scene_id`
+隔离。`analyze_video` 与 Web 分析接口同时接受 `calibration_keyframes`，并继续支持旧的
+`preview_anchor` 单帧参数。
+
 ## V6 原生 Web 工作台、硬件编解码与 API 智能探测
 
 - **原生 Starlette Web Studio（`mtt/web/server.py`、`mtt/web/jobs.py`）**：通过 `python -m mtt web` 启动本地单页工作台，前后端接口严格遵循 [`docs/WEB_API_CONTRACT.md`](WEB_API_CONTRACT.md)。提供本机视频零拷贝直开（`POST /api/videos/open-local`）、完整支持 HTTP `Range` (`206 Partial Content`) 的原片与标注视频流式服务、任意帧台网与候选球员预览（`POST /api/videos/{id}/preview`），以及异步任务管理器 `JobManager`（`scan`、`analyze`、`demo`，支持 `ProgressUpdate` `0% ~ 100%` 单调进度轮询与任务取消，并在完成时附带完整 `players_view`、`overview_lines` 与下载 `urls`）。

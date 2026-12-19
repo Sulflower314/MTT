@@ -12,6 +12,36 @@ Point = tuple[float, float]
 Rect = tuple[float, float, float, float]  # 原图像素 x1, y1, x2, y2
 
 
+def normalize_crop_rect(crop_rect, width: int, height: int) -> tuple[int, int, int, int] | None:
+    """校验并规范化原片裁剪框，裁剪宽高按偶数对齐。
+
+    全画幅不需要切片，统一返回 ``None``。裁剪区域至少为 64×64，
+    以兼容常用的 yuv420p/NVENC 编码路径。
+    """
+    if crop_rect is None:
+        return None
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        raise ValueError("视频宽高必须为正整数")
+    if not isinstance(crop_rect, (tuple, list)) or len(crop_rect) != 4:
+        raise ValueError("crop_rect 须为 (x1, y1, x2, y2)")
+    if any(type(value) is not int for value in crop_rect):
+        raise ValueError("crop_rect 坐标必须为整数")
+    x1, y1, x2, y2 = crop_rect
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+        raise ValueError("crop_rect 须满足 0 ≤ x1 < x2 ≤ width、0 ≤ y1 < y2 ≤ height")
+    if (x1, y1, x2, y2) == (0, 0, width, height):
+        return None
+    crop_width = x2 - x1
+    crop_height = y2 - y1
+    if crop_width < 64 or crop_height < 64:
+        raise ValueError("裁剪区域最小为 64×64")
+    crop_width -= crop_width % 2
+    crop_height -= crop_height % 2
+    if crop_width < 64 or crop_height < 64:
+        raise ValueError("裁剪区域偶数对齐后最小为 64×64")
+    return x1, y1, x1 + crop_width, y1 + crop_height
+
+
 @dataclass(frozen=True, order=True)
 class FrameSpan:
     """原片上的非空半开区间。"""
@@ -109,6 +139,7 @@ class ClipConfig:
     idle_gap_sec: float = 2.0
     pad_before_sec: float = 1.5
     pad_after_sec: float = 1.0
+    crop_rect: tuple[int, int, int, int] | None = None
 
     def __post_init__(self):
         for key, choices in (("skip_mode", ("off", "smart", "fast")),
@@ -131,6 +162,12 @@ class ClipConfig:
         if self.force_keep_spans is not None:
             spans = tuple(s if isinstance(s, FrameSpan) else FrameSpan(*s) for s in self.force_keep_spans)
             object.__setattr__(self, "force_keep_spans", spans)
+        if self.crop_rect is not None:
+            if not isinstance(self.crop_rect, (tuple, list)) or len(self.crop_rect) != 4:
+                raise ValueError("crop_rect 须为 (x1, y1, x2, y2)")
+            if any(type(value) is not int for value in self.crop_rect):
+                raise ValueError("crop_rect 坐标必须为整数")
+            object.__setattr__(self, "crop_rect", tuple(self.crop_rect))
 
     def frame_span(self, video: VideoInfo) -> FrameSpan:
         # 取时间戳落在 [start_sec, end_sec) 内的所有帧。
@@ -217,6 +254,7 @@ class CourtGeometry:
     ball_envelope: Rect | None = None
     source: str = "fallback"
     camera_view: str = ""  # 保留视觉模型的斜视判断，orientation 仍为追踪器主轴
+    net_polygon: tuple[Point, ...] = ()
 
 
 @dataclass
@@ -244,6 +282,32 @@ class PreviewAnchor:
 
     def __iter__(self):
         return iter((self.image, self.ids, self.court))
+
+
+@dataclass
+class CalibrationKeyframe:
+    """生成前用于融合台网和锁定球员的单帧标定记录。"""
+    frame_index: int
+    time_sec: float
+    scene_id: int | None = None
+    source: Literal["manual", "local", "api"] = "manual"
+    table_polygon: list[Point] = field(default_factory=list)
+    net_polygon: list[Point] = field(default_factory=list)
+    selected_player_ids: tuple[int, ...] = ()
+    player_boxes: dict[int, Rect] = field(default_factory=dict)
+    handedness: dict[int, str] = field(default_factory=dict)
+    preview_anchor: "PreviewAnchor | None" = None
+
+    def __post_init__(self):
+        if type(self.frame_index) is not int or self.frame_index < 0:
+            raise ValueError("关键帧号必须为非负整数")
+        if not isinstance(self.time_sec, (int, float)) or self.time_sec < 0:
+            raise ValueError("关键帧时间必须为非负数")
+        if self.source not in ("manual", "local", "api"):
+            raise ValueError("关键帧来源仅支持 manual、local、api")
+        self.selected_player_ids = tuple(self.selected_player_ids)
+        if any(type(player_id) is not int or player_id < 1 for player_id in self.selected_player_ids):
+            raise ValueError("选中球员编号必须为正整数")
 
 
 @dataclass

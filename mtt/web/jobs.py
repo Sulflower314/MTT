@@ -110,8 +110,46 @@ def _safe_clip(payload: dict[str, Any] | None) -> ClipConfig | None:
     raw = dict(payload)
     if raw.get("selected_rallies") is not None:
         raw["selected_rallies"] = tuple(raw["selected_rallies"])
+    if raw.get("crop_rect") is not None:
+        value = raw["crop_rect"]
+        if isinstance(value, str):
+            value = value.replace("，", ",").split(",")
+        if isinstance(value, (list, tuple)) and len(value) == 4:
+            raw["crop_rect"] = tuple(int(round(float(item))) for item in value)
     allowed = {field for field in ClipConfig.__dataclass_fields__}
     return ClipConfig(**{key: value for key, value in raw.items() if key in allowed})
+
+
+def _safe_calibration_keyframes(value: Any) -> list[Any] | None:
+    """Convert JSON keyframes to model instances while retaining old clients."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("calibration_keyframes 必须是数组")
+    try:
+        from ..models import CalibrationKeyframe
+    except ImportError:
+        return list(value)
+    allowed = set(CalibrationKeyframe.__dataclass_fields__)
+    result = []
+    for item in value:
+        if isinstance(item, CalibrationKeyframe):
+            result.append(item)
+            continue
+        if not isinstance(item, dict):
+            raise ValueError("calibration_keyframes 每一项必须是对象")
+        raw = {key: val for key, val in item.items() if key in allowed}
+        for key in ("table_polygon", "net_polygon"):
+            if raw.get(key) is not None:
+                raw[key] = [tuple(map(float, point)) for point in raw[key]]
+        if raw.get("player_boxes") is not None:
+            raw["player_boxes"] = {
+                int(pid): tuple(map(float, box)) for pid, box in raw["player_boxes"].items()
+            }
+        if raw.get("selected_player_ids") is not None:
+            raw["selected_player_ids"] = tuple(int(pid) for pid in raw["selected_player_ids"])
+        result.append(CalibrationKeyframe(**raw))
+    return result
 
 
 def _safe_table(value: Any) -> Any:
@@ -256,6 +294,11 @@ class JobManager:
                 config = _safe_config(payload.get("compute_config", {}),
                                       selected_player_ids=payload.get("selected_player_ids"))
                 clip = _safe_clip(payload.get("clip_config"))
+                if payload.get("crop_rect") is not None:
+                    clip_values = dict(vars(clip)) if clip is not None else {}
+                    clip_values["crop_rect"] = payload.get("crop_rect")
+                    clip = _safe_clip(clip_values)
+                keyframes = _safe_calibration_keyframes(payload.get("calibration_keyframes"))
                 kwargs = dict(reference_video=videos.get(payload.get("reference_video_id")),
                               template=payload.get("template", "auto"),
                               target_players=payload.get("target_players", "all"),
@@ -263,6 +306,11 @@ class JobManager:
                               track_ball=payload.get("track_ball", True), table=_safe_table(payload.get("table")),
                               compute_config=config, clip_config=clip,
                               progress_callback=callback)
+                if keyframes is not None:
+                    kwargs["calibration_keyframes"] = keyframes
+                for name in ("table_polygon", "net_polygon"):
+                    if payload.get(name) is not None:
+                        kwargs[name] = [tuple(map(float, point)) for point in payload[name]]
                 with api_key_scope(payload.get("api_key", "")):
                     try:
                         result = analyze_video(source, output, **kwargs)

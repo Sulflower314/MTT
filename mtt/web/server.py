@@ -20,7 +20,33 @@ from starlette.staticfiles import StaticFiles
 from .. import calibrate_scene, default_compute_mode, preview_players, probe_api_provider, probe_video, read_frame_at
 from ..models import ApiProviderConfig, ClipConfig, ComputeConfig, FrameSpan, api_key_scope, dataclass_to_dict
 from ..gpu_monitor import query_gpu_status
-from .jobs import JobManager, _safe_table
+from .jobs import JobManager, _safe_config, _safe_table
+
+
+def _quad_value(value: Any, name: str) -> tuple[int, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.replace("，", ",").split(",")
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise ValueError(f"{name} 必须包含 4 个数字")
+    numbers = tuple(float(item) for item in value)
+    if any(not number.is_integer() for number in numbers):
+        raise ValueError(f"{name} 坐标必须为整数")
+    return tuple(int(number) for number in numbers)
+
+
+def _polygon_value(value: Any, name: str) -> list[tuple[float, float]] | None:
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise ValueError(f"{name} 必须包含 4 个点")
+    result = []
+    for point in value:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ValueError(f"{name} 的点必须是 [x, y]")
+        result.append((float(point[0]), float(point[1])))
+    return result
 
 
 class MTTWeb:
@@ -198,6 +224,9 @@ class MTTWeb:
         data = await request.json()
         try:
             info = probe_video(path)
+            crop_rect = _quad_value(data.get("crop_rect"), "crop_rect")
+            table_polygon = _polygon_value(data.get("table_polygon"), "table_polygon")
+            net_polygon = _polygon_value(data.get("net_polygon"), "net_polygon")
             frame_index = data.get("frame_index")
             time_sec = data.get("time_sec")
             if frame_index is None and time_sec is not None:
@@ -226,8 +255,22 @@ class MTTWeb:
                 court, anchor, notice = calibration.court, calibration.anchor, calibration.reason or None
             if anchor is None:
                 try:
-                    anchor = preview_players(path, frame_index, scene_id=int(data.get("scene_id", 1)), config=config,
-                                             table=_safe_table(data.get("table")))
+                    preview_kwargs = dict(scene_id=int(data.get("scene_id", 1)), config=config,
+                                          table=_safe_table(data.get("table")))
+                    if table_polygon is not None:
+                        preview_kwargs["table_polygon"] = table_polygon
+                    if net_polygon is not None:
+                        preview_kwargs["net_polygon"] = net_polygon
+                    if crop_rect is not None:
+                        preview_kwargs["crop_rect"] = tuple(map(int, crop_rect))
+                    try:
+                        anchor = preview_players(path, frame_index, **preview_kwargs)
+                    except TypeError as exc:
+                        if not any(key in str(exc) for key in ("table_polygon", "net_polygon", "crop_rect")):
+                            raise
+                        for key in ("table_polygon", "net_polygon", "crop_rect"):
+                            preview_kwargs.pop(key, None)
+                        anchor = preview_players(path, frame_index, **preview_kwargs)
                     court = anchor.court
                 except Exception as exc:
                     notice = str(exc)
@@ -261,8 +304,60 @@ class MTTWeb:
                                 "clothing_locked": number in getattr(anchor, "clothing", {})})
             return JSONResponse({"frame_index": frame_index, "time_sec": frame_index / info.fps,
                                  "width": info.width, "height": info.height,
+                                 "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None,
                                  "preview_image_url": f"/api/previews/{name}", "court": court_data,
                                  "players": players, "notice": notice})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def preview_multi(self, request: Request) -> Response:
+        """Extract evenly spaced preview keyframes for calibration."""
+        path = self._video(request.path_params["video_id"])
+        try:
+            data = await request.json()
+            info = probe_video(path)
+            frame_values = data.get("frame_indices")
+            if frame_values is None:
+                start = int(data.get("start_frame", 0))
+                end = int(data.get("end_frame", info.frame_count))
+                count = max(1, min(32, int(data.get("count", 3))))
+                start = max(0, min(info.frame_count - 1, start))
+                end = max(start + 1, min(info.frame_count, end))
+                if count == 1:
+                    frame_values = [start]
+                else:
+                    frame_values = [round(start + (end - start - 1) * i / (count - 1)) for i in range(count)]
+            frames = []
+            crop_rect = _quad_value(data.get("crop_rect"), "crop_rect")
+            table_polygon = _polygon_value(data.get("table_polygon"), "table_polygon")
+            net_polygon = _polygon_value(data.get("net_polygon"), "net_polygon")
+            config = _safe_config(data.get("compute_config") or {})
+            for raw_frame in frame_values:
+                frame_index = max(0, min(info.frame_count - 1, int(raw_frame)))
+                kwargs = dict(scene_id=int(data.get("scene_id", 1)), config=config,
+                              table=_safe_table(data.get("table")))
+                if table_polygon is not None:
+                    kwargs["table_polygon"] = table_polygon
+                if net_polygon is not None:
+                    kwargs["net_polygon"] = net_polygon
+                if crop_rect is not None:
+                    kwargs["crop_rect"] = tuple(map(int, crop_rect))
+                try:
+                    anchor = preview_players(path, frame_index, **kwargs)
+                except TypeError as exc:
+                    if not any(key in str(exc) for key in ("table_polygon", "net_polygon", "crop_rect")):
+                        raise
+                    for key in ("table_polygon", "net_polygon", "crop_rect"):
+                        kwargs.pop(key, None)
+                    anchor = preview_players(path, frame_index, **kwargs)
+                court = getattr(anchor, "court", None)
+                frames.append({"frame_index": frame_index, "time_sec": frame_index / info.fps,
+                               "scene_id": int(data.get("scene_id", 1)),
+                               "court": dataclass_to_dict(court) if court is not None else None,
+                               "players": [{"player_id": number, "bbox": list(map(float, box))}
+                                           for number, box in getattr(anchor, "boxes", {}).items()]})
+            return JSONResponse({"video_id": request.path_params["video_id"], "frames": frames,
+                                 "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None})
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -328,6 +423,7 @@ def create_app(output_root: str | Path | None = None) -> Starlette:
         Route("/api/videos/{video_id}/stream", service.stream),
         Route("/api/videos/{video_id}/frame", service.frame),
         Route("/api/videos/{video_id}/preview", service.preview, methods=["POST"]),
+        Route("/api/videos/{video_id}/preview-multi", service.preview_multi, methods=["POST"]),
         Route("/api/previews/{name}", service.preview_image),
         Route("/api/jobs/{kind}", service.create_job, methods=["POST"]),
         Route("/api/jobs/{job_id}/cancel", service.cancel, methods=["POST"]),

@@ -19,6 +19,112 @@ _LOCK_SAMPLES = 3
 _INVALID_COST = 1e4
 
 
+def translate_point(point, crop_rect):
+    """把原片像素点转换为裁剪画布局部坐标。"""
+    if crop_rect is None or point is None:
+        return point
+    return float(point[0] - crop_rect[0]), float(point[1] - crop_rect[1])
+
+
+def translate_rect(rect, crop_rect, width=None, height=None):
+    """平移并裁剪原片矩形到局部画布，空交集返回 None。"""
+    if rect is None:
+        return None
+    if crop_rect is None:
+        values = tuple(float(v) for v in rect)
+    else:
+        cx1, cy1, cx2, cy2 = crop_rect
+        x1, y1, x2, y2 = rect
+        x1, y1 = max(cx1, x1), max(cy1, y1)
+        x2, y2 = min(cx2, x2), min(cy2, y2)
+        if x1 >= x2 or y1 >= y2:
+            return None
+        values = (x1 - cx1, y1 - cy1, x2 - cx1, y2 - cy1)
+    if width is not None and height is not None:
+        x1, y1, x2, y2 = values
+        values = (max(0., min(float(width), x1)), max(0., min(float(height), y1)),
+                  max(0., min(float(width), x2)), max(0., min(float(height), y2)))
+        if values[0] >= values[2] or values[1] >= values[3]:
+            return None
+    return values
+
+
+def translate_polygon(polygon, crop_rect, width=None, height=None):
+    """平移多边形顶点，顶点顺序保持不变。"""
+    if not polygon:
+        return []
+    points = [translate_point(point, crop_rect) for point in polygon]
+    if width is None or height is None:
+        return points
+    return [(max(0., min(float(width), x)), max(0., min(float(height), y)))
+            for x, y in points]
+
+
+def fuse_keyframe_polygons(keyframes, *, scene_id=None, moving=False):
+    """按机位融合关键帧的四点台网标定。
+
+    手动帧优先，固定机位逐顶点取中位数，移动机位返回按时间排序的分段几何。
+    """
+    selected = [item for item in (keyframes or [])
+                if scene_id is None or getattr(item, "scene_id", None) in (None, scene_id)]
+    if not selected:
+        return [] if moving else {}
+
+    def polygon(name, rows):
+        manual = [row for row in rows if getattr(row, "source", "manual") == "manual"]
+        rows = manual or rows
+        values = [getattr(row, name, None) for row in rows]
+        values = [value for value in values if value and len(value) == 4]
+        if not values:
+            return None
+        result = np.median(np.asarray(values, dtype=np.float32), axis=0)
+        return [tuple(map(float, point)) for point in result]
+
+    if moving and len({getattr(item, "frame_index", 0) for item in selected}) >= 2:
+        return [{"frame_index": int(getattr(item, "frame_index", 0)),
+                 "time_sec": float(getattr(item, "time_sec", 0.)),
+                 "table_polygon": polygon("table_polygon", [item]),
+                 "net_polygon": polygon("net_polygon", [item])}
+                for item in sorted(selected, key=lambda item: getattr(item, "frame_index", 0))]
+    return {"table_polygon": polygon("table_polygon", selected),
+            "net_polygon": polygon("net_polygon", selected),
+            "frame_index": int(np.median([getattr(item, "frame_index", 0) for item in selected]))}
+
+
+def keyframe_geometry_at(keyframes, frame_index, *, scene_id=None):
+    """取得移动机位在指定帧最近的台网几何。"""
+    rows = [item for item in (keyframes or [])
+            if scene_id is None or getattr(item, "scene_id", None) in (None, scene_id)]
+    if not rows:
+        return {}
+    item = min(rows, key=lambda value: abs(getattr(value, "frame_index", 0) - frame_index))
+    return {"table_polygon": [tuple(point) for point in (getattr(item, "table_polygon", None) or ())],
+            "net_polygon": [tuple(point) for point in (getattr(item, "net_polygon", None) or ())],
+            "frame_index": int(getattr(item, "frame_index", 0))}
+
+
+def merge_keyframe_player_anchors(keyframes, *, scene_id=None):
+    """合并多个关键帧的锁人框、中心和衣着模板。"""
+    selected = [item for item in (keyframes or [])
+                if scene_id is None or getattr(item, "scene_id", None) in (None, scene_id)]
+    boxes, centers, handedness, clothing = {}, {}, {}, {}
+    samples = {}
+    for item in selected:
+        for number, rect in (getattr(item, "player_boxes", None) or {}).items():
+            samples.setdefault(int(number), []).append(tuple(float(v) for v in rect))
+        for number, side in (getattr(item, "handedness", None) or {}).items():
+            if side in ("left", "right"):
+                handedness[int(number)] = side
+        for number, profile in (getattr(item, "clothing", None) or {}).items():
+            if profile is not None:
+                clothing[int(number)] = profile
+    for number, values in samples.items():
+        rect = np.median(np.asarray(values, dtype=np.float32), axis=0)
+        boxes[number] = tuple(map(float, rect))
+        centers[number] = ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2)
+    return {"boxes": boxes, "centers": centers, "handedness": handedness, "clothing": clothing}
+
+
 def parse_players(value):
     if value == "all":
         return None
