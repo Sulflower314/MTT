@@ -472,6 +472,17 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
             if court_roi is not None:
                 x1, y1, x2, y2 = court_roi
                 court_roi = (x1 - cx1, y1 - cy1, x2 - cx1, y2 - cy1)
+            if table is not None:
+                from dataclasses import replace as _replace_dc
+                updates = {}
+                if getattr(table, "net_x", None) is not None:
+                    updates["net_x"] = float(table.net_x) - cx1
+                if getattr(table, "net_top_y", None) is not None:
+                    updates["net_top_y"] = float(table.net_top_y) - cy1
+                if getattr(table, "table_y", None) is not None:
+                    updates["table_y"] = float(table.table_y) - cy1
+                if updates:
+                    table = _replace_dc(table, **updates)
     table_polygon = validate_polygon(table_polygon, "球台") if table_polygon is not None else None
     net_polygon = validate_polygon(net_polygon, "球网") if net_polygon is not None else None
     manual, roi = _configuration(table, court_roi, width, height)

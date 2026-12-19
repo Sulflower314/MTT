@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from collections import defaultdict
 from dataclasses import fields, is_dataclass
+from enum import Enum
 from html import escape
 from itertools import zip_longest
 from pathlib import Path
 from statistics import mean
 from typing import Any, Iterable
+
+import numpy as np
 
 from .models import TECHNIQUES, AnalysisReport, ComparisonResult, PoseSequence, Stroke, StrokeMetrics
 
@@ -45,14 +49,32 @@ def build_analysis_report(
 
 
 def _json_value(value: Any) -> Any:
-    if is_dataclass(value):
+    if is_dataclass(value) and not isinstance(value, type):
         return {field.name: _json_value(getattr(value, field.name)) for field in fields(value)}
+    if isinstance(value, Enum):
+        return _json_value(value.value)
     if isinstance(value, Path):
         return str(value)
-    if isinstance(value, dict):
-        return {str(key): _json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, np.ndarray):
+        return _json_value(value.tolist())
+    if isinstance(value, (bytes, bytearray, memoryview, np.bytes_)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, (complex, np.complexfloating)):
+        return str(complex(value)) if (math.isfinite(value.real) and math.isfinite(value.imag)) else None
+    if isinstance(value, np.generic):
+        item = value.item()
+        return str(item) if item is value else _json_value(item)
+    if isinstance(value, (list, tuple, set)):
         return [_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(_json_value(key)): _json_value(item) for key, item in value.items()}
     return value
 
 
@@ -499,6 +521,7 @@ def export_report(report: AnalysisReport, out_dir: str | Path) -> dict[str, Path
         data["clip_summary"]["skipped_ratio"] = 1 - report.clip_summary["kept_ratio"]
     if report.ball is not None:
         data["ball"]["diagnostics"]["detection_rate"] = report.ball.diagnostics.detection_rate
+    data = _json_value(data)
     json_path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
     return files
 

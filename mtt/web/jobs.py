@@ -9,9 +9,12 @@ import time
 import traceback
 import tempfile
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
+
+import numpy as np
 
 from ..models import (ApiProviderConfig, ClipConfig, ComputeConfig, ProgressUpdate,
                       api_key_scope, dataclass_to_dict)
@@ -71,14 +74,34 @@ def _progress_value(update: Any) -> dict[str, Any]:
 
 
 def _json_safe(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _json_safe(getattr(value, field.name))
+                for field in fields(value)
+                if "api_key" not in field.name.lower()}
+    if isinstance(value, Enum):
+        return _json_safe(value.value)
     if isinstance(value, Path):
         return str(value)
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, list):
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    if isinstance(value, (bytes, bytearray, memoryview, np.bytes_)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, (complex, np.complexfloating)):
+        return str(complex(value)) if (math.isfinite(value.real) and math.isfinite(value.imag)) else None
+    if isinstance(value, np.generic):
+        item = value.item()
+        return str(item) if item is value else _json_safe(item)
+    if isinstance(value, (list, tuple, set)):
         return [_json_safe(item) for item in value]
     if isinstance(value, dict):
-        return {key: _json_safe(item) for key, item in value.items()
+        return {str(_json_safe(key)): _json_safe(item) for key, item in value.items()
                 if "api_key" not in str(key).lower()}
     return value
 
@@ -208,7 +231,7 @@ def _report_payload(report: Any, job_id: str) -> dict[str, Any]:
         item["chart_url"] = base + (f"player_{item['player_id']}_chart" if p_idx > 0 else "chart")
         players.append(item)
     payload["players_view"] = players
-    return payload
+    return _json_safe(payload)
 
 
 class JobManager:
@@ -344,4 +367,4 @@ class JobManager:
                 "progress": dict(job.progress), "elapsed_sec": round(job.elapsed_sec, 3),
                 "error": job.error, "scan_result": _json_safe(dataclass_to_dict(job.scan_result)) if job.scan_result is not None else None,
                 "report": _report_payload(job.report, job.job_id) if job.report is not None else None}
-        return data
+        return _json_safe(data)

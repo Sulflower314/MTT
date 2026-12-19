@@ -35,8 +35,8 @@ class TableConfig:
         top = self.net_top_y if self.net_top_y is not None else table - .1525 * length / 2.74
         if not (0 < length <= width and 0 < x < width and 0 <= top < table <= height):
             raise ValueError("请检查球台长度、网柱横坐标、网顶与台面像素位置")
-        return dict(net_x=x, net_top_y=top, table_y=table, length_px=length,
-                    estimated=estimated, source=("edge" if line else "proportion") if estimated else "manual")
+        return dict(net_x=float(x), net_top_y=float(top), table_y=float(table), length_px=float(length),
+                    estimated=bool(estimated), source=("edge" if line else "proportion") if estimated else "manual")
 
 
 def _table_edge(image):
@@ -636,13 +636,16 @@ def _court_calibration(table, court, width, height, image):
         fields["net_top_y"] = None
     result = TableConfig(**fields).resolve(width, height, image)
     if any(value is None for value in vars(table).values()):
-        result.update(estimated=court.source != "manual" or result["estimated"], source=court.source)
+        result.update(estimated=bool(court.source != "manual" or result["estimated"]), source=court.source)
+    result.update(net_x=float(result["net_x"]), net_top_y=float(result["net_top_y"]),
+                  table_y=float(result["table_y"]), length_px=float(result["length_px"]),
+                  estimated=bool(result["estimated"]))
     return result
 
 
 def _net_line(court, calibration):
     polygon = getattr(court, "net_polygon", ()) if court is not None else ()
-    if polygon and len(polygon) == 4:
+    if court is not None and court.orientation == "end" and polygon and len(polygon) == 4:
         (x, y), (u, v) = polygon[:2]
         if abs(u - x) > 1 or abs(v - y) > 1:
             dx, dy = u - x, v - y
@@ -955,7 +958,7 @@ class _FlightSearch:
         live = [p for p in self.active if index-p.point.frame_index <= _MAX_MISSING+1]
         current = []
         for (x, y), rank, protected, roi in sorted(candidates, key=lambda item: item[1])[:18]:
-            point = BallPoint(index, x, y)
+            point = BallPoint(int(index), float(x), float(y))
             extensions = [self._extend(node, point, rank, protected, roi) for node in live]
             extensions = sorted((node for node in extensions if node is not None),
                                 key=lambda node: node.score, reverse=True)
@@ -1051,7 +1054,7 @@ class _FlightSearch:
         for dt in range(1, gap):
             x, y = a.x+vx*dt, a.y+vy*dt + .5*ay*dt*(dt-gap)
             if 0 <= x < width and 0 <= y < height:
-                points.append(BallPoint(a.frame_index+dt, x, y, predicted=True))
+                points.append(BallPoint(int(a.frame_index+dt), float(x), float(y), predicted=True))
         return points
 
 
@@ -1201,17 +1204,18 @@ def analyze_track(points, fps, height, calibration, *, net_line=None, event_gap=
         dt = b.frame_index-a.frame_index
         if not 1 <= dt <= event_gap:
             continue
-        b.speed_px_s = math.hypot(b.x-a.x, b.y-a.y) * fps / dt
+        b.speed_px_s = float(math.hypot(b.x-a.x, b.y-a.y) * fps / dt)
         speeds.append(b.speed_px_s)
         s, u = (net_line(a.x, a.y), net_line(b.x, b.y)) if net_line else (a.x-net, b.x-net)
         if min(s, u) <= 0 < max(s, u):
             t = -s/(u-s)
             clearance = top - (a.y + (b.y-a.y)*t)
-            track.crossings.append(dict(frame=a.frame_index + int(t*dt+.5),
-                                        height_normalized=clearance/height, height_cm=clearance*scale*100))
+            track.crossings.append(dict(frame=int(a.frame_index + int(t*dt+.5)),
+                                        height_normalized=float(clearance/height),
+                                        height_cm=float(clearance*scale*100)))
     if speeds:
         track.speed_px_s = float(np.mean(speeds))
-        track.speed_m_s = track.speed_px_s * scale
+        track.speed_m_s = float(track.speed_px_s * scale)
     for a, b, c in zip(measured, measured[1:], measured[2:]):
         left, right = b.frame_index-a.frame_index, c.frame_index-b.frame_index
         if not (1 <= left <= event_gap and 1 <= right <= event_gap):
@@ -1230,9 +1234,9 @@ def analyze_track(points, fps, height, calibration, *, net_line=None, event_gap=
                     cv2.pointPolygonTest(polygon, (float(b.x), float(b.y)), False) >= 0)
         if (on_table and dy > 1 and v < -1
                 and abs(b.y-calibration["table_y"]) < height*.055 and dx*u >= 0):
-            track.bounces.append(b.frame_index)
+            track.bounces.append(int(b.frame_index))
         elif dx*u < 0 and dx*u + dy*v < 0:
-            track.turns.append(b.frame_index)
+            track.turns.append(int(b.frame_index))
     track.spin, track.spin_reason = estimate_spin(track, fps)
     return track
 

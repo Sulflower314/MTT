@@ -15,6 +15,7 @@ import numpy as np
 
 from . import api_calibration
 from .models import MEDIAPIPE_LANDMARK_NAMES, ProgressUpdate, TECHNIQUES
+from .reporting import _json_value
 from .video import read_frame_at, read_frames_at
 
 
@@ -60,7 +61,7 @@ def _roi(sequence, indices):
     return max(0., x1 - dx), max(0., y1 - dy), min(1., x2 + dx), min(1., y2 + dy)
 
 
-def _triptych(path, sequence, indices, frame_cache=None):
+def _triptych(path, sequence, indices, frame_cache=None, *, crop_rect=None):
     roi = _roi(sequence, indices)
     if roi is None:
         return None
@@ -68,7 +69,8 @@ def _triptych(path, sequence, indices, frame_cache=None):
     try:
         for index in indices:
             image = (frame_cache.get(index) if frame_cache is not None
-                     else read_frame_at(path, frame_index=index))
+                     else (read_frame_at(path, frame_index=index) if crop_rect is None
+                           else read_frame_at(path, frame_index=index, crop_rect=crop_rect)))
             if image is None:
                 return None
             height, width = image.shape[:2]
@@ -100,7 +102,7 @@ def _messages(batch, images):
         if number in images:
             row["image_frames"] = dict(zip(_PHASES, images[number][0]))
         rows.append(row)
-    summary = json.dumps({"techniques": TECHNIQUES, "strokes": rows},
+    summary = json.dumps(_json_value({"techniques": TECHNIQUES, "strokes": rows}),
                          ensure_ascii=False, allow_nan=False)
     content = summary
     if images:
@@ -150,7 +152,7 @@ def _apply_response(content, batch, images):
     return updated
 
 
-def refine_strokes(path, sequences, strokes_by_player, config, progress_callback=None):
+def refine_strokes(path, sequences, strokes_by_player, config, progress_callback=None, *, crop_rect=None):
     """批量更新有效精判，返回可直接写入报告的安全提示。"""
     ordered = sorted(((player, stroke) for player, strokes in strokes_by_player.items()
                       for stroke in strokes), key=lambda entry: (entry[1].impact_frame, entry[0]))
@@ -176,12 +178,14 @@ def refine_strokes(path, sequences, strokes_by_player, config, progress_callback
                     all_indices.extend(frames)
         if all_indices:
             try:
-                frame_cache = read_frames_at(path, all_indices)
+                frame_cache = (read_frames_at(path, all_indices) if crop_rect is None
+                               else read_frames_at(path, all_indices, crop_rect=crop_rect))
             except (OSError, RuntimeError, ValueError):
                 # 兼容旧的调用方和测试替换，真实视频仍走上面的单遍路径。
                 for index in sorted(set(all_indices)):
                     try:
-                        frame_cache[index] = read_frame_at(path, frame_index=index)
+                        frame_cache[index] = (read_frame_at(path, frame_index=index) if crop_rect is None
+                                              else read_frame_at(path, frame_index=index, crop_rect=crop_rect))
                     except (OSError, RuntimeError, ValueError):
                         pass
 
@@ -203,7 +207,11 @@ def refine_strokes(path, sequences, strokes_by_player, config, progress_callback
         result = {}
         for number, player, stroke in batch:
             frames = _phase_frames(stroke)
-            if frames is not None and (url := _triptych(path, sequences[player], frames, frame_cache)):
+            if frames is None:
+                continue
+            url = (_triptych(path, sequences[player], frames, frame_cache) if crop_rect is None
+                   else _triptych(path, sequences[player], frames, frame_cache, crop_rect=crop_rect))
+            if url:
                 result[number] = frames, url
         return result
 

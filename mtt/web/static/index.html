@@ -27,7 +27,7 @@
     <!-- 顶部居中灵动岛（Dynamic Island）实时状态舱 -->
     <div class="island-anchor">
       <div id="dynamicIsland" class="dynamic-island" data-state="idle" data-expanded="false">
-        <div class="island-main" id="islandMain" role="button" tabindex="0" aria-label="展开或收起实时状态舱">
+        <div class="island-main" id="islandMain" role="button" tabindex="0" aria-expanded="false" aria-controls="islandDrawer" aria-label="展开或收起实时状态舱">
           <span class="status-pulse" aria-hidden="true">
             <span class="status-pulse-ring"></span>
             <span class="status-pulse-dot"></span>
@@ -80,6 +80,27 @@
               <span id="islandFpsReadout">0.0 FPS</span>
               <span id="islandElapsedReadout">已用 0.0s</span>
             </div>
+          </div>
+
+          <!-- 任务失败错误常驻舱 -->
+          <div class="island-error-panel" id="islandErrorPanel" role="alert" hidden>
+            <div class="island-error-head">
+              <span class="island-error-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9"></circle>
+                  <line x1="12" y1="8" x2="12" y2="12.5"></line>
+                  <line x1="12" y1="16" x2="12.01" y2="16"></line>
+                </svg>
+              </span>
+              <span class="island-error-title" id="islandErrorTitle">任务执行失败</span>
+              <button type="button" class="error-dismiss-btn" id="islandErrorDismissBtn" aria-label="关闭错误提示" title="关闭错误提示">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18"></line>
+                  <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+              </button>
+            </div>
+            <pre class="island-error-detail mono" id="islandErrorDetail"></pre>
           </div>
 
           <!-- GPU 详细遥测行 -->
@@ -841,7 +862,7 @@
             </details>
           </div>
 
-          <!-- 吸底主操作舱 + 内联进度条 -->
+          <!-- 吸底主操作舱 + 内联进度条 + 常驻错误条 -->
           <div class="config-footer">
             <div class="inline-job-progress" id="inlineJobProgress" hidden>
               <div class="inline-job-head">
@@ -855,6 +876,26 @@
                 <span id="inlineJobMsg">准备启动任务...</span>
                 <button type="button" class="link-danger" id="inlineCancelBtn">取消</button>
               </div>
+            </div>
+
+            <div class="inline-job-error" id="inlineJobError" role="alert" hidden>
+              <div class="inline-error-head">
+                <span class="inline-error-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9"></circle>
+                    <line x1="12" y1="8" x2="12" y2="12.5"></line>
+                    <line x1="12" y1="16" x2="12.01" y2="16"></line>
+                  </svg>
+                </span>
+                <span class="inline-error-title" id="inlineErrorTitle">任务执行失败</span>
+                <button type="button" class="error-dismiss-btn" id="inlineErrorDismissBtn" aria-label="关闭错误提示" title="关闭错误提示">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                  </svg>
+                </button>
+              </div>
+              <pre class="inline-error-detail mono" id="inlineErrorDetail"></pre>
             </div>
 
             <button type="button" class="btn-primary-hero" id="btnStartAnalyze" disabled>

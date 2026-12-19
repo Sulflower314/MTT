@@ -23,7 +23,7 @@ from .. import court as local_court
 from ..models import ApiProviderConfig, ClipConfig, ComputeConfig, FrameSpan, api_key_scope, dataclass_to_dict
 from ..video import draw_court
 from ..gpu_monitor import query_gpu_status
-from .jobs import JobManager, _safe_config, _safe_table
+from .jobs import JobManager, _json_safe, _safe_config, _safe_table
 
 
 def _quad_value(value: Any, name: str) -> tuple[int, ...] | None:
@@ -522,11 +522,11 @@ class MTTWeb:
                     court_data["source"] = "manual"
                     court_data["source_label"] = "手动校正"
                 _ensure_court_polygons(court_data)
-            return JSONResponse({"frame_index": frame_index, "time_sec": frame_index / info.fps,
-                                 "width": info.width, "height": info.height, "scope": scope,
-                                 "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None,
-                                 "preview_image_url": f"/api/previews/{name}", "court": court_data,
-                                 "players": players, "notice": notice})
+            return JSONResponse(_json_safe({"frame_index": frame_index, "time_sec": frame_index / info.fps,
+                                            "width": info.width, "height": info.height, "scope": scope,
+                                            "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None,
+                                            "preview_image_url": f"/api/previews/{name}", "court": court_data,
+                                            "players": players, "notice": notice}))
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -595,9 +595,9 @@ class MTTWeb:
                     "player_boxes": {str(p["player_id"]): p["bbox"] for p in entry["players"]},
                     "handedness": {str(p["player_id"]): p.get("handedness", "right") for p in entry["players"]},
                 })
-            return JSONResponse({"video_id": request.path_params["video_id"], "frames": frames,
-                                 "keyframes": keyframes,
-                                 "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None})
+            return JSONResponse(_json_safe({"video_id": request.path_params["video_id"], "frames": frames,
+                                            "keyframes": keyframes,
+                                            "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None}))
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -617,7 +617,19 @@ class MTTWeb:
         job = self.jobs.get(request.path_params["job_id"])
         if job is None:
             raise HTTPException(404, "任务不存在")
-        return JSONResponse(self.jobs.as_dict(job))
+        try:
+            return JSONResponse(self.jobs.as_dict(job))
+        except Exception as exc:
+            return JSONResponse(_json_safe({
+                "job_id": job.job_id,
+                "kind": job.kind,
+                "status": "failed",
+                "progress": dict(job.progress),
+                "elapsed_sec": round(job.elapsed_sec, 3),
+                "error": job.error or f"结果序列化失败：{exc}",
+                "scan_result": None,
+                "report": None,
+            }))
 
     async def cancel(self, request: Request) -> Response:
         job = self.jobs.cancel(request.path_params["job_id"])

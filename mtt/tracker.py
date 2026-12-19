@@ -854,9 +854,14 @@ def preview_players(video_path, frame_index=None, *, time_sec=None, scene_id=1, 
         seconds = frame_index / info.fps
     scope = dict(anchor_frame=frame_index, frame_span=frame_span) if frame_index or frame_span else {}
     if court is None:
-        court = detect_court(video_path, table=table, court_roi=config.court_roi,
-                             crop_rect=crop_rect, table_polygon=table_polygon,
-                             net_polygon=net_polygon, **scope)
+        court_kwargs = dict(table=table, court_roi=config.court_roi, **scope)
+        if crop_rect is not None:
+            court_kwargs["crop_rect"] = crop_rect
+        if table_polygon is not None:
+            court_kwargs["table_polygon"] = table_polygon
+        if net_polygon is not None:
+            court_kwargs["net_polygon"] = net_polygon
+        court = detect_court(video_path, **court_kwargs)
     timestamp = round(seconds * 1000)
     gpu = (config.mode in ("gpu", "hybrid") and config.pose_device != "cpu"
            and not (session is not None and session.pose_fallback))

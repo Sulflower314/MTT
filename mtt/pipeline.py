@@ -26,7 +26,7 @@ from .smoothing import smooth_sequence
 from .tracker import (PlayerTracker, TrackingIdentities, _geometry, fuse_keyframe_polygons,
                       keyframe_geometry_at,
                       merge_keyframe_player_anchors, parse_players, preview_players,
-                      stable_sequences, translate_polygon, translate_rect)
+                      stable_sequences, translate_point, translate_polygon, translate_rect)
 from .reporting import build_analysis_report, export_report
 from .segmentation import SegmentationConfig, refine_impacts, segment_strokes
 from .video import make_synthetic_video, probe_video, read_video, video_encoder, write_annotated_video
@@ -398,7 +398,7 @@ def fuse_calibration_keyframes(keyframes, *, scene_id=None, moving=False):
     return fuse_keyframe_polygons(keyframes, scene_id=scene_id, moving=moving)
 
 
-def _apply_keyframe_geometry(court, keyframes, scene, frame_index=None):
+def _apply_keyframe_geometry(court, keyframes, scene, frame_index=None, crop_rect=None):
     if court is None or not keyframes:
         return court
     import numpy as np
@@ -413,6 +413,15 @@ def _apply_keyframe_geometry(court, keyframes, scene, frame_index=None):
         fused = fused[0] if fused else {}
     if not fused:
         return court
+    if crop_rect is not None:
+        cx1, cy1, cx2, cy2 = crop_rect
+        crop_w, crop_h = int(cx2 - cx1), int(cy2 - cy1)
+        if court.width == crop_w and court.height == crop_h:
+            fused = {
+                name: (translate_polygon(value, crop_rect, crop_w, crop_h)
+                       if name in ("table_polygon", "net_polygon") and value else value)
+                for name, value in fused.items()
+            }
     result = copy.copy(court)
     for name in ("table_polygon", "net_polygon"):
         value = fused.get(name)
@@ -450,12 +459,15 @@ def _apply_keyframe_geometry(court, keyframes, scene, frame_index=None):
 
 
 def apply_crop_to_court(court, crop_rect):
-    """将原片标定几何转换到裁剪后局部画布。"""
+    """将原片标定几何转换到裁剪后局部画布，已裁剪对象幂等返回。"""
     if court is None or crop_rect is None:
         return court
     cx1, cy1, cx2, cy2 = crop_rect
+    width, height = int(cx2 - cx1), int(cy2 - cy1)
+    if court.width == width and court.height == height:
+        return court
     result = copy.copy(court)
-    result.width, result.height = int(cx2 - cx1), int(cy2 - cy1)
+    result.width, result.height = width, height
     for name in ("table_polygon", "net_polygon"):
         points = getattr(result, name, ()) or ()
         if points:
@@ -484,6 +496,78 @@ def apply_crop_to_court(court, crop_rect):
             zones.append(value)
     result.player_zones = tuple(zones)
     return result
+
+
+def apply_crop_to_anchor(anchor, crop_rect, *, _memo=None):
+    """将原片 PreviewAnchor 转换为裁剪画布坐标，已裁剪锚点幂等保持并支持按 id() 记忆化。"""
+    if anchor is None or crop_rect is None or getattr(anchor, "court", None) is None:
+        return anchor
+    if _memo is not None and id(anchor) in _memo:
+        return _memo[id(anchor)]
+    cx1, cy1, cx2, cy2 = crop_rect
+    width, height = int(cx2 - cx1), int(cy2 - cy1)
+    if anchor.court.width == width and anchor.court.height == height:
+        if _memo is not None:
+            _memo[id(anchor)] = anchor
+        return anchor
+    result = copy.copy(anchor)
+    result.court = apply_crop_to_court(anchor.court, crop_rect)
+    image = getattr(anchor, "image", None)
+    if image is not None:
+        try:
+            result.image = image[cy1:cy2, cx1:cx2].copy()
+        except (AttributeError, IndexError, TypeError):
+            result.image = image
+    boxes, centers, valid = {}, {}, set()
+    for number in anchor.ids:
+        rect = translate_rect(anchor.boxes.get(number), crop_rect, width, height)
+        center = anchor.centers.get(number)
+        if rect is None or center is None:
+            continue
+        local_center = translate_point(center, crop_rect)
+        if not (0.0 <= local_center[0] <= width and 0.0 <= local_center[1] <= height):
+            continue
+        boxes[number] = rect
+        centers[number] = local_center
+        valid.add(number)
+    result.ids = [number for number in anchor.ids if number in valid]
+    result.boxes = boxes
+    result.centers = centers
+    result.clothing = {number: profile for number, profile in anchor.clothing.items() if number in valid}
+    result.positions = {number: side for number, side in anchor.positions.items() if number in valid}
+    result.handedness = {number: side for number, side in anchor.handedness.items() if number in valid}
+    if _memo is not None:
+        _memo[id(anchor)] = result
+    return result
+
+
+def _apply_crop_to_player_anchor_data(data, crop_rect):
+    if crop_rect is None:
+        return data
+    cx1, cy1, cx2, cy2 = crop_rect
+    width, height = int(cx2 - cx1), int(cy2 - cy1)
+    raw_boxes = data.get("boxes", {})
+    boxes, centers, valid = {}, {}, set()
+    for number, rect in raw_boxes.items():
+        cropped = translate_rect(rect, crop_rect, width, height)
+        center = data.get("centers", {}).get(number)
+        if cropped is None or center is None:
+            continue
+        local_center = translate_point(center, crop_rect)
+        if not (0.0 <= local_center[0] <= width and 0.0 <= local_center[1] <= height):
+            continue
+        boxes[number] = cropped
+        centers[number] = local_center
+        valid.add(number)
+    return {
+        **data,
+        "boxes": boxes,
+        "centers": centers,
+        "handedness": {number: side for number, side in data.get("handedness", {}).items()
+                       if number in valid},
+        "clothing": {number: profile for number, profile in data.get("clothing", {}).items()
+                     if number in valid or number not in raw_boxes},
+    }
 
 
 def _apply_crop_to_table(table, crop_rect):
@@ -786,8 +870,19 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
     spans_by_scene = defaultdict(list)
     for index, (span, _, scene) in enumerate(segments):
         spans_by_scene[scene.scene_id].append((index, span))
+    caller_preview_anchor = preview_anchor is not None
+    explicit_keyframe_boxes = any(bool(getattr(item, "player_boxes", None))
+                                  for item in calibration_keyframes)
     scene_anchors = {}
+    keyframe_data_by_scene = {}
+    keyframe_hands_by_scene = {}
+    anchor_crop_memo = {}
     for scene in scenes:
+        scene_keyframes = _keyframes_for_scene(calibration_keyframes, scene, len(scenes))
+        merged_scene = _apply_crop_to_player_anchor_data(
+            merge_keyframe_player_anchors(scene_keyframes), crop_rect)
+        keyframe_data_by_scene[scene.scene_id] = merged_scene
+        keyframe_hands_by_scene[scene.scene_id] = merged_scene["handedness"]
         scene.stats.update(frame_count=0, players={}, rally_ids=[], realtime_speed=_is_realtime(scene))
         indexed_spans = spans_by_scene.get(scene.scene_id, ())
         if not indexed_spans and scene is not anchor_scene:
@@ -802,15 +897,19 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
             frame_span=FrameSpan(scene.start_frame, scene.end_frame), anchor_frame=frame)
         kept = _nearest_span((span for _, span in indexed_spans), frame) if indexed_spans else None
         with _timed(timings, "court"):
-            scene.court, scene_anchors[scene.scene_id], config = _scene_calibration(
+            raw_court, raw_anchor, config = _scene_calibration(
                 video_path, scene, config, kept, frame, preview_anchor if scene is anchor_scene else None,
                 scene_table, manual_roi, scope, warnings, progress_callback=emit,
                 table_polygon=scene_table_poly, net_polygon=scene_net_poly)
             scene.court = _apply_keyframe_geometry(
-                scene.court, _keyframes_for_scene(calibration_keyframes, scene, len(scenes)), scene, frame)
+                raw_court, scene_keyframes, scene, frame, crop_rect=crop_rect)
             scene.court = apply_crop_to_court(scene.court, crop_rect)
+            scene_anchors[scene.scene_id] = apply_crop_to_anchor(
+                raw_anchor, crop_rect, _memo=anchor_crop_memo)
             scene.has_table = scene.court.source != "fallback" and scene.court.table_bbox is not None
             scene.table_confidence = scene.court.confidence
+    if preview_anchor is not None:
+        preview_anchor = apply_crop_to_anchor(preview_anchor, crop_rect, _memo=anchor_crop_memo)
     emit(ProgressUpdate(18.0, "台网与球员锚点标定", "台网与球员锚点标定完成", 0, 0, 0.0, None))
 
     fallback, local_results, segment_info = [], {}, {}
@@ -831,8 +930,9 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                     preview_anchor = preview_players(
                         video_path, anchor_frame, scene_id=anchor_scene.scene_id,
                         frame_span=FrameSpan(anchor_scene.start_frame, anchor_scene.end_frame),
-                        config=config, table=table, backend=backend, court=anchor_scene.court,
-                        session=session, **preview_options)
+                        config=config, table=_apply_crop_to_table(table, crop_rect),
+                        backend=backend, court=anchor_scene.court,
+                        session=session, crop_rect=crop_rect, **preview_options)
         if preview_anchor is not None and set(config.preview_ids) - set(preview_anchor.ids):
             if calibration_keyframes:
                 config = replace(config, preview_ids=tuple(i for i in config.preview_ids if i in preview_anchor.ids))
@@ -850,19 +950,34 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                 identities = TrackingIdentities(tracking_anchor, config.preview_ids)
             selected_ids = sorted({int(number) for item in calibration_keyframes
                                    for number in (getattr(item, "selected_player_ids", ()) or ())})
-            merged = merge_keyframe_player_anchors(calibration_keyframes)
+            merged = _apply_crop_to_player_anchor_data(
+                merge_keyframe_player_anchors(calibration_keyframes), crop_rect)
+            valid_ids = set(merged["centers"])
+            if explicit_keyframe_boxes and not caller_preview_anchor and valid_ids:
+                identities.anchor = None
+                identities.templates.clear()
+                identities.positions.clear()
             for number, profile in merged["clothing"].items():
+                if crop_rect is not None and explicit_keyframe_boxes and number not in valid_ids:
+                    continue
                 if hasattr(profile, "upper"):
                     identities.templates[number] = (profile.upper, profile.lower)
-            for number, center in merged["centers"].items():
-                for scene in scenes:
-                    if scene.court is not None and scene.court.width and scene.court.height:
+            for number in valid_ids:
+                identities.templates.setdefault(number, (None, None))
+            if crop_rect is not None and explicit_keyframe_boxes:
+                selected_ids = [number for number in selected_ids if number in valid_ids]
+                identities.selected = tuple(number for number in identities.selected if number in valid_ids)
+            for scene in scenes:
+                data = keyframe_data_by_scene.get(scene.scene_id, {})
+                centers_map = data.get("centers") or merged["centers"]
+                if scene.court is not None and scene.court.width and scene.court.height:
+                    for number, center in centers_map.items():
                         identities.positions[scene.scene_id, number] = (
-                            center[0] / scene.court.width, center[1] / scene.court.height)
+                            float(center[0] / scene.court.width), float(center[1] / scene.court.height))
             if selected_ids and not identities.selected:
                 identities.selected = tuple(selected_ids)
             identities.next_id = max([identities.next_id, *identities.templates.keys(),
-                                      *selected_ids], default=0) + 1
+                                      *identities.selected], default=0) + 1
         order = list(range(len(segments)))
         if tracking_anchor is not None:
             tracked_frame = tracking_anchor.frame_index
@@ -880,7 +995,8 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
             segment_config = config if ordinal == 0 and preview_anchor is None else replace(config, preview_ids=())
             context = (dict(identities=identities, scene_id=scene.scene_id, frame_offset=span.start_frame)
                        if identities is not None else None)
-            if context and scene_anchors.get(scene.scene_id) is not None:
+            if (context and scene_anchors.get(scene.scene_id) is not None
+                    and not (explicit_keyframe_boxes and not caller_preview_anchor)):
                 context["scene_anchor"] = scene_anchors[scene.scene_id]
             current = segment_info[index] = {}
             decode_span = None if span.start_frame == 0 and span.end_frame == video.frame_count else span
@@ -944,8 +1060,11 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
         for scene_id, indexed_spans in spans_by_scene.items():
             preview_hands = (tracking_anchor.handedness if tracking_anchor is not None
                              and tracking_anchor.scene_id == scene_id else {})
-            hands_by_scene[scene_id] = {**preview_hands, **_scene_hands(
-                scene_anchors.get(scene_id), tracking_anchor, indexed_spans, local_results, fps)}
+            hands_by_scene[scene_id] = {
+                **preview_hands,
+                **_scene_hands(scene_anchors.get(scene_id), tracking_anchor, indexed_spans, local_results, fps),
+                **keyframe_hands_by_scene.get(scene_id, {}),
+            }
         first_impacts, results = {}, {}
         rally_starts = [rally.start_frame for rally in rallies]
         for index, (span, _, scene) in enumerate(segments):
@@ -975,7 +1094,7 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
             strokes, _ = measured
             warnings.extend(refine_strokes(video_path, sequences, {
                 key: swings for key, swings in strokes.items() if key and (not requested or key in requested)
-            }, config, progress_callback=emit))
+            }, config, progress_callback=emit, crop_rect=crop_rect))
     for current in segment_info.values():
         info.update({key: value for key, value in current.items() if key != "identity_ambiguous"})
     info.update(locked_players=sorted({number for current in segment_info.values()

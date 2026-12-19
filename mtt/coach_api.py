@@ -6,6 +6,7 @@ import json
 import requests
 
 from . import api_calibration
+from .reporting import _json_value
 
 
 def build_prompt(player, ball):
@@ -24,8 +25,8 @@ def build_prompt(player, ball):
     if ball:
         summary = {k: getattr(ball, k) for k in ("speed_px_s", "speed_m_s", "spin", "spin_reason",
                                                 "crossings", "bounces", "contacts")}
-    return json.dumps({"player_id": player.player_id, "fps": player.fps, "strokes": rows,
-                       "ball": summary}, ensure_ascii=False, allow_nan=False)
+    return json.dumps(_json_value({"player_id": player.player_id, "fps": player.fps, "strokes": rows,
+                                   "ball": summary}), ensure_ascii=False, allow_nan=False)
 
 
 def coach_player(player, ball, config):

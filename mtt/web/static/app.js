@@ -128,11 +128,18 @@
     apiProbeTimer: null,
     apiProbeSeq: 0,
 
-    // 异步任务轮询
+    // 异步任务轮询与灵动岛定时器
     activeJobId: null,
     activeJobKind: null,
+    jobLaunching: false,
+    sourceLoading: false,
+    jobLaunchSeq: 0,
+    jobLaunchController: null,
+    jobLaunchAbortReason: null,
     jobPollTimer: null,
     gpuPollTimer: null,
+    islandCollapseTimer: null,
+    jobResetTimer: null,
 
     // 报告与复盘状态
     report: null,
@@ -157,6 +164,7 @@
       'islandProgressPanel', 'islandStageName', 'islandStageMsg', 'islandEtaText',
       'islandCancelBtn', 'islandProgressBar', 'islandProgressFill',
       'islandFrameCounter', 'islandFpsReadout', 'islandElapsedReadout',
+      'islandErrorPanel', 'islandErrorTitle', 'islandErrorDismissBtn', 'islandErrorDetail',
       'telRecommended', 'telMemory', 'telEncDec', 'telPowerTemp',
       'viewSwitcher', 'reviewReadyDot', 'toastStack',
 
@@ -199,7 +207,9 @@
       'apiVisionFeatures', 'rowApiCal', 'apiCalHint', 'apiRefinerHint',
       'chkApiCal', 'chkApiRefiner', 'chkApiCoach',
       'inlineJobProgress', 'inlineJobStage', 'inlineJobPct', 'inlineJobFill',
-      'inlineJobMsg', 'inlineCancelBtn', 'btnStartAnalyze', 'btnStartAnalyzeText',
+      'inlineJobMsg', 'inlineCancelBtn',
+      'inlineJobError', 'inlineErrorTitle', 'inlineErrorDismissBtn', 'inlineErrorDetail',
+      'btnStartAnalyze', 'btnStartAnalyzeText',
 
       'reviewEmptyState', 'reviewWorkspace', 'reviewRunDemoBtn',
       'reviewPlayerTabs', 'filterScene', 'filterRally', 'filterTech',
@@ -330,20 +340,70 @@
     }, duration);
   }
 
+  function formatErrorDetail(raw) {
+    if (raw === null || raw === undefined) return '';
+    if (typeof raw === 'string') return raw.trim();
+    if (raw instanceof Error) return (raw.message || String(raw)).trim();
+    if (Array.isArray(raw)) {
+      return raw
+        .map((item) => {
+          if (item && typeof item === 'object' && item.msg) {
+            const loc = Array.isArray(item.loc) ? item.loc.join('.') : '';
+            return loc ? `${loc}: ${item.msg}` : String(item.msg);
+          }
+          return typeof item === 'string' ? item : JSON.stringify(item);
+        })
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+    }
+    if (typeof raw === 'object') {
+      const candidate = raw.detail ?? raw.error ?? raw.message;
+      if (candidate !== undefined && candidate !== raw) {
+        return formatErrorDetail(candidate);
+      }
+      try {
+        return JSON.stringify(raw, null, 2);
+      } catch {
+        return String(raw);
+      }
+    }
+    return String(raw).trim();
+  }
+
   async function apiJson(url, options = {}) {
+    const { headers: optHeaders, ...restOptions } = options;
     const res = await fetch(url, {
-      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-      ...options,
+      ...restOptions,
+      headers: { 'Content-Type': 'application/json', ...(optHeaders || {}) },
     });
+    const rawText = await res.text();
     let payload = null;
-    try {
-      payload = await res.json();
-    } catch {
-      payload = null;
+    let parseFailed = false;
+    if (rawText && rawText.trim()) {
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        payload = null;
+        parseFailed = true;
+      }
     }
     if (!res.ok) {
-      const msg = (payload && (payload.detail || payload.error || payload.message)) || `请求失败 (${res.status})`;
-      throw new Error(msg);
+      const structuredMsg = payload && formatErrorDetail(payload.detail ?? payload.error ?? payload.message);
+      const rawSnippet = rawText ? rawText.trim().slice(0, 1600) : '';
+      let msg = structuredMsg;
+      if (!msg) {
+        msg = rawSnippet ? `HTTP ${res.status}: ${rawSnippet}` : `请求失败 (HTTP ${res.status})`;
+      }
+      const err = new Error(msg);
+      err.httpStatus = res.status;
+      throw err;
+    }
+    if (parseFailed) {
+      const err = new Error(`响应格式异常 (HTTP ${res.status}): ${rawText.trim().slice(0, 800)}`);
+      err.httpStatus = res.status;
+      err.isParseError = true;
+      throw err;
     }
     return payload;
   }
@@ -372,7 +432,42 @@
   }
 
   function setIslandExpanded(expanded) {
-    dom.dynamicIsland.dataset.expanded = expanded ? 'true' : 'false';
+    const isExp = Boolean(expanded);
+    dom.dynamicIsland.dataset.expanded = isExp ? 'true' : 'false';
+    if (dom.islandMain) {
+      dom.islandMain.setAttribute('aria-expanded', isExp ? 'true' : 'false');
+    }
+    if (dom.islandDrawer) {
+      dom.islandDrawer.inert = !isExp;
+    }
+  }
+
+  function clearIslandTimers() {
+    if (state.islandCollapseTimer) {
+      clearTimeout(state.islandCollapseTimer);
+      state.islandCollapseTimer = null;
+    }
+    if (state.jobResetTimer) {
+      clearTimeout(state.jobResetTimer);
+      state.jobResetTimer = null;
+    }
+  }
+
+  function hideJobErrorPanels() {
+    dom.islandErrorPanel.hidden = true;
+    dom.inlineJobError.hidden = true;
+  }
+
+  function dismissJobError(e) {
+    if (e) e.stopPropagation();
+    clearIslandTimers();
+    hideJobErrorPanels();
+    if (!state.activeJobId && dom.dynamicIsland.dataset.state === 'error') {
+      dom.dynamicIsland.dataset.state = 'idle';
+      dom.islandIdleStatus.hidden = false;
+      dom.islandIdleStatus.textContent = '就绪';
+      setIslandExpanded(false);
+    }
   }
 
   async function pollGpuTelemetry() {
@@ -426,6 +521,9 @@
   }
 
   function updateJobProgressUI(job) {
+    clearIslandTimers();
+    hideJobErrorPanels();
+
     const p = (job && job.progress) || {};
     const pct = clamp(Number(p.percent) || 0, 0, 100);
     const pctStr = `${pct.toFixed(1)}%`;
@@ -466,7 +564,8 @@
     dom.btnStartAnalyzeText.textContent = `正在处理 ${pctStr}`;
   }
 
-  function resetJobProgressUI(finalState = 'idle', idleText = '就绪') {
+  function resetJobProgressUI(finalState = 'idle', idleText = '就绪', errorDetail = '', failedStage = '') {
+    clearIslandTimers();
     dom.dynamicIsland.dataset.state = finalState;
     dom.islandIdleStatus.hidden = false;
     dom.islandIdleStatus.textContent = idleText;
@@ -476,9 +575,30 @@
     dom.btnStartAnalyzeText.textContent = '开始生成分析';
     updateActionButtonsState();
 
-    if (finalState !== 'error') {
-      window.setTimeout(() => {
-        if (!state.activeJobId) setIslandExpanded(false);
+    if (finalState === 'error') {
+      const baseTitle = idleText && idleText !== '任务失败' ? idleText : '任务执行失败';
+      const cleanStage = typeof failedStage === 'string' ? failedStage.trim() : '';
+      const fullTitle = cleanStage && !baseTitle.includes(cleanStage)
+        ? `${baseTitle} · ${cleanStage}`
+        : baseTitle;
+      const detailText = formatErrorDetail(errorDetail) || '未知错误，请检查服务端日志或输入参数。';
+
+      dom.islandErrorTitle.textContent = fullTitle;
+      dom.islandErrorDetail.textContent = detailText;
+      dom.islandErrorPanel.hidden = false;
+
+      dom.inlineErrorTitle.textContent = fullTitle;
+      dom.inlineErrorDetail.textContent = detailText;
+      dom.inlineJobError.hidden = false;
+
+      setIslandExpanded(true);
+    } else {
+      hideJobErrorPanels();
+      state.islandCollapseTimer = window.setTimeout(() => {
+        state.islandCollapseTimer = null;
+        if (!state.activeJobId && dom.dynamicIsland.dataset.state !== 'error') {
+          setIslandExpanded(false);
+        }
       }, 900);
     }
   }
@@ -540,8 +660,34 @@
     });
   }
 
+  function invalidateActiveOrLaunchingJob(reason = 'video_switch') {
+    state.jobLaunchSeq += 1;
+    if (state.jobLaunchController) {
+      state.jobLaunchAbortReason = reason;
+      try {
+        state.jobLaunchController.abort();
+      } catch {
+        // ignore abort error
+      }
+      state.jobLaunchController = null;
+    }
+    state.jobLaunching = false;
+    if (state.jobPollTimer) {
+      clearTimeout(state.jobPollTimer);
+      state.jobPollTimer = null;
+    }
+    if (state.activeJobId) {
+      const staleJobId = state.activeJobId;
+      state.activeJobId = null;
+      state.activeJobKind = null;
+      fetch(`/api/jobs/${encodeURIComponent(staleJobId)}/cancel`, { method: 'POST' }).catch(() => {});
+      scheduleGpuPoll();
+    }
+  }
+
   function loadPrimaryVideo(meta) {
     invalidatePendingPreview();
+    invalidateActiveOrLaunchingJob('video_switch');
     state.video = meta;
     state.trimStart = 0;
     state.trimEnd = Number(meta.duration_sec) || 0;
@@ -596,6 +742,15 @@
     dom.viewportStage.classList.remove('crop-focus');
     renderKeyframes();
     dom.calibrationMetaText.textContent = '已载入原片，可点击「自动识别当前帧」或单独标定台网';
+    clearIslandTimers();
+    hideJobErrorPanels();
+    dom.dynamicIsland.dataset.state = 'idle';
+    dom.islandIdleStatus.hidden = false;
+    dom.islandJobCompact.hidden = true;
+    dom.islandProgressPanel.hidden = true;
+    dom.inlineJobProgress.hidden = true;
+    dom.btnStartAnalyzeText.textContent = '开始生成分析';
+    setIslandExpanded(false);
     dom.islandIdleStatus.textContent = `${meta.filename || '已载入'} · ${Number(meta.fps).toFixed(0)} FPS`;
 
     setCanvasTool('select');
@@ -606,8 +761,8 @@
 
   function updateActionButtonsState() {
     const hasVideo = Boolean(state.video);
-    const busy = Boolean(state.activeJobId);
-    const previewBusy = busy || state.previewLoading;
+    const busy = Boolean(state.activeJobId || state.jobLaunching);
+    const previewBusy = busy || state.previewLoading || state.sourceLoading;
 
     const videoControls = [
       dom.detectPreviewBtn, dom.apiCalibrateBtn, dom.btnRedetectPlayers,
@@ -675,9 +830,22 @@
       }
     }
 
-    dom.btnStartAnalyze.disabled = !hasVideo || busy;
-    dom.runDemoBtn.disabled = busy;
-    if (dom.reviewRunDemoBtn) dom.reviewRunDemoBtn.disabled = busy;
+    const sourceInputs = [
+      dom.videoFileInput, dom.localPathInput, dom.openLocalBtn,
+      dom.refVideoFileInput, dom.refLocalPathInput, dom.openRefLocalBtn,
+    ];
+    sourceInputs.forEach((el) => {
+      if (el) el.disabled = busy;
+    });
+    if (dom.uploadDropzone) {
+      dom.uploadDropzone.style.pointerEvents = busy ? 'none' : '';
+      dom.uploadDropzone.style.opacity = busy ? '0.45' : '';
+    }
+
+    const launchBlocked = busy || state.sourceLoading;
+    dom.btnStartAnalyze.disabled = !hasVideo || launchBlocked;
+    dom.runDemoBtn.disabled = launchBlocked;
+    if (dom.reviewRunDemoBtn) dom.reviewRunDemoBtn.disabled = launchBlocked;
   }
 
   // ========================================================================
@@ -925,11 +1093,14 @@
       updatePlayheadUI(dom.sourceVideo.currentTime || 0);
     });
 
-    // 键盘快捷键（仅在视图 01 且焦点不在输入框时生效）
+    // 键盘快捷键（仅在视图 01 且焦点不在输入控件或按钮时生效）
     document.addEventListener('keydown', (e) => {
       if (state.activeView !== 'clip' || !state.video) return;
-      const tag = (document.activeElement && document.activeElement.tagName) || '';
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const activeEl = document.activeElement;
+      const tag = (activeEl && activeEl.tagName) || '';
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
+      const onInteractiveBtn = tag === 'BUTTON' || Boolean(activeEl && activeEl.closest('button, [role="button"]'));
 
       if (e.code === 'Escape' && state.canvasTool !== 'select') {
         e.preventDefault();
@@ -943,6 +1114,7 @@
       }
 
       if (e.code === 'Space') {
+        if (onInteractiveBtn) return;
         e.preventDefault();
         dom.btnPlayToggle.click();
       } else if (e.code === 'ArrowLeft') {
@@ -2405,39 +2577,133 @@
     };
   }
 
+  const JOB_LAUNCH_TIMEOUT_MS = 30000;
+  const JOB_POLL_TIMEOUT_MS = 15000;
+
   async function launchJob(endpoint, bodyObj, initialStage) {
-    if (state.activeJobId) {
+    if (state.activeJobId || state.jobLaunching) {
       showToast('当前已有任务运行中，请先等待完成或取消', 'warn');
       return;
     }
+    if (state.sourceLoading) {
+      showToast('正在载入新视频，请等待载入完成后再启动任务', 'warn');
+      return;
+    }
+    const mySeq = ++state.jobLaunchSeq;
+    const controller = new AbortController();
+    let timedOut = false;
+    let createdJobId = null;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      if (state.jobLaunchController === controller) {
+        state.jobLaunchAbortReason = 'timeout';
+      }
+      try {
+        controller.abort();
+      } catch {
+        // ignore abort error
+      }
+    }, JOB_LAUNCH_TIMEOUT_MS);
+
+    state.jobLaunching = true;
+    state.jobLaunchController = controller;
+    state.jobLaunchAbortReason = null;
+    updateActionButtonsState();
+    clearIslandTimers();
+    hideJobErrorPanels();
+
     try {
       const res = await apiJson(endpoint, {
         method: 'POST',
         body: JSON.stringify(bodyObj),
+        signal: controller.signal,
       });
+      if (mySeq !== state.jobLaunchSeq) {
+        if (res && res.job_id) {
+          fetch(`/api/jobs/${encodeURIComponent(res.job_id)}/cancel`, { method: 'POST' }).catch(() => {});
+        }
+        return;
+      }
+      if (!res || !res.job_id) {
+        throw new Error('服务端未返回有效的任务 ID');
+      }
+      createdJobId = res.job_id;
       state.activeJobId = res.job_id;
       state.activeJobKind = res.kind;
+      state.jobLaunching = false;
+      state.jobLaunchController = null;
       updateActionButtonsState();
       scheduleGpuPoll();
       updateJobProgressUI({
         progress: { percent: 0, stage: initialStage, message: '任务已提交，等待计算管线响应...', current: 0, total: 0, fps: 0, eta_sec: null },
         elapsed_sec: 0,
       });
-      startJobPolling(res.job_id);
+      startJobPolling(res.job_id, initialStage, mySeq);
     } catch (err) {
-      showToast(`启动任务失败：${err.message}`, 'error');
-      resetJobProgressUI('error', '任务启动失败');
+      if (mySeq !== state.jobLaunchSeq) {
+        return;
+      }
+      if (createdJobId && state.activeJobId === createdJobId) {
+        state.activeJobId = null;
+        state.activeJobKind = null;
+        fetch(`/api/jobs/${encodeURIComponent(createdJobId)}/cancel`, { method: 'POST' }).catch(() => {});
+        scheduleGpuPoll();
+      }
+      state.jobLaunching = false;
+      state.jobLaunchController = null;
+      const isAbort = Boolean(err && (err.name === 'AbortError' || controller.signal.aborted));
+      if (isAbort && !timedOut && state.jobLaunchAbortReason === 'video_switch') {
+        return;
+      }
+      const errMsg = timedOut
+        ? '启动任务请求超时（超过 30s 无响应），请检查后端服务状态后重试'
+        : (formatErrorDetail(err) || '启动请求失败');
+      showToast(`启动任务失败：${errMsg}`, 'error', 6000);
+      resetJobProgressUI('error', '任务启动失败', errMsg, initialStage);
+    } finally {
+      clearTimeout(timeoutId);
+      if (mySeq === state.jobLaunchSeq) {
+        if (state.jobLaunchController === controller) {
+          state.jobLaunchController = null;
+        }
+        state.jobLaunching = false;
+        updateActionButtonsState();
+      }
     }
   }
 
-  function startJobPolling(jobId) {
-    if (state.jobPollTimer) clearTimeout(state.jobPollTimer);
+  function startJobPolling(jobId, initialStage = '', launchSeq = null) {
+    if (state.jobPollTimer) {
+      clearTimeout(state.jobPollTimer);
+      state.jobPollTimer = null;
+    }
+    let lastStage = initialStage || '';
+    let consecutiveErrors = 0;
+    const isStale = () => (
+      state.activeJobId !== jobId ||
+      (launchSeq !== null && state.jobLaunchSeq !== launchSeq)
+    );
 
     const pollOnce = async () => {
-      if (state.activeJobId !== jobId) return;
+      if (isStale()) return;
+      const pollController = new AbortController();
+      const pollTimeoutId = window.setTimeout(() => {
+        try {
+          pollController.abort();
+        } catch {
+          // ignore abort error
+        }
+      }, JOB_POLL_TIMEOUT_MS);
       try {
-        const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
-        if (state.activeJobId !== jobId) return;
+        const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, {
+          signal: pollController.signal,
+        });
+        if (isStale()) return;
+        consecutiveErrors = 0;
+
+        if (job && job.progress && job.progress.stage) {
+          lastStage = job.progress.stage;
+        }
 
         if (job.status === 'running' || job.status === 'queued' || job.status === 'pending') {
           updateJobProgressUI(job);
@@ -2449,6 +2715,7 @@
         const finishedKind = job.kind || state.activeJobKind;
         state.activeJobId = null;
         state.activeJobKind = null;
+        state.jobPollTimer = null;
         scheduleGpuPoll();
 
         if (job.status === 'succeeded') {
@@ -2456,7 +2723,18 @@
             ...job,
             progress: { ...(job.progress || {}), percent: 100.0, stage: '已完成' },
           });
-          window.setTimeout(() => resetJobProgressUI('idle', '任务已完成'), 450);
+          const doneSeq = state.jobLaunchSeq;
+          state.jobResetTimer = window.setTimeout(() => {
+            state.jobResetTimer = null;
+            if (
+              !state.activeJobId &&
+              !state.jobLaunching &&
+              state.jobLaunchSeq === doneSeq &&
+              dom.dynamicIsland.dataset.state !== 'error'
+            ) {
+              resetJobProgressUI('idle', '任务已完成');
+            }
+          }, 450);
 
           if (finishedKind === 'scan' && job.scan_result) {
             renderScanResult(job.scan_result);
@@ -2470,13 +2748,37 @@
           resetJobProgressUI('idle', '任务已取消');
           showToast('任务已取消', 'warn');
         } else {
-          resetJobProgressUI('error', '任务失败');
-          showToast(`任务执行失败：${job.error || '未知错误'}`, 'error', 6000);
+          const errText = formatErrorDetail(job.error) || (job.progress && job.progress.message) || '未知错误';
+          const failedStage = (job.progress && job.progress.stage) || lastStage;
+          resetJobProgressUI('error', '任务失败', errText, failedStage);
+          showToast(`任务执行失败：${errText}`, 'error', 6000);
         }
       } catch (err) {
-        if (state.activeJobId === jobId) {
-          state.jobPollTimer = setTimeout(pollOnce, 800);
+        if (isStale()) return;
+        consecutiveErrors += 1;
+        const isPollTimeout = Boolean(err && err.name === 'AbortError');
+        const isClientHttpErr = Boolean(err && err.httpStatus >= 400 && err.httpStatus < 500);
+        const isServerOrParseErr = Boolean(err && (err.httpStatus >= 500 || err.isParseError));
+        const maxAttempts = isClientHttpErr ? 1 : ((isServerOrParseErr || isPollTimeout) ? 2 : 4);
+
+        if (consecutiveErrors >= maxAttempts) {
+          state.activeJobId = null;
+          state.activeJobKind = null;
+          state.jobPollTimer = null;
+          scheduleGpuPoll();
+          if (!err || err.httpStatus !== 404) {
+            fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(() => {});
+          }
+          const errText = isPollTimeout
+            ? '轮询任务状态超时，请检查后端服务响应'
+            : (formatErrorDetail(err) || '轮询任务状态异常');
+          resetJobProgressUI('error', '任务状态异常', errText, lastStage);
+          showToast(`任务状态异常：${errText}`, 'error', 6000);
+          return;
         }
+        state.jobPollTimer = setTimeout(pollOnce, 600);
+      } finally {
+        clearTimeout(pollTimeoutId);
       }
     };
 
@@ -3670,6 +3972,10 @@
 
     // 灵动岛展开/收起
     dom.islandMain.addEventListener('click', () => {
+      if (state.islandCollapseTimer) {
+        clearTimeout(state.islandCollapseTimer);
+        state.islandCollapseTimer = null;
+      }
       const cur = dom.dynamicIsland.dataset.expanded === 'true';
       setIslandExpanded(!cur);
     });
@@ -3682,15 +3988,26 @@
 
     dom.islandCancelBtn.addEventListener('click', cancelActiveJob);
     dom.inlineCancelBtn.addEventListener('click', cancelActiveJob);
+    dom.islandErrorDismissBtn.addEventListener('click', dismissJobError);
+    dom.inlineErrorDismissBtn.addEventListener('click', dismissJobError);
 
     // 本地文件上传与拖拽
     const handleFileUpload = async (file) => {
       if (!file) return;
+      if (state.activeJobId || state.jobLaunching) {
+        showToast('当前已有任务运行中，请先等待完成或取消后再载入新视频', 'warn');
+        return;
+      }
+      state.sourceLoading = true;
+      updateActionButtonsState();
       try {
         const meta = await uploadVideoFile(file);
         loadPrimaryVideo(meta);
       } catch (err) {
         showToast(err.message, 'error');
+      } finally {
+        state.sourceLoading = false;
+        updateActionButtonsState();
       }
     };
 
@@ -3719,11 +4036,20 @@
 
     // 本机路径零拷贝直开
     const doOpenLocal = async () => {
+      if (state.activeJobId || state.jobLaunching) {
+        showToast('当前已有任务运行中，请先等待完成或取消后再载入新视频', 'warn');
+        return;
+      }
+      state.sourceLoading = true;
+      updateActionButtonsState();
       try {
         const meta = await openLocalVideo(dom.localPathInput.value);
         loadPrimaryVideo(meta);
       } catch (err) {
         showToast(`直开失败：${err.message}`, 'error');
+      } finally {
+        state.sourceLoading = false;
+        updateActionButtonsState();
       }
     };
     dom.openLocalBtn.addEventListener('click', doOpenLocal);
@@ -3919,6 +4245,7 @@
 
   function init() {
     bindDom();
+    setIslandExpanded(false);
     bindTimelineInteractions();
     bindCalibrationInteractions();
     bindReviewInteractions();
