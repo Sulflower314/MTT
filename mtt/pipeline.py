@@ -18,14 +18,15 @@ from .court import detect_court
 from .coach_api import coach_player
 from .models import (AnalysisReport, BallDiagnostics, BallTrack, ClipConfig, ComparisonResult,
                      ComputeConfig, FrameSpan, Landmark, PlayerReport, PoseFrame, PoseSequence,
-                     RallySegment, SceneSegment, TimelineMap, VideoScanResult, skipped_idle_seconds)
+                     ProgressUpdate, RallySegment, SceneSegment, TimelineMap, VideoScanResult,
+                     skipped_idle_seconds)
 from .pose import refine_sequences, scheduled_analysis
 from .smoothing import smooth_sequence
 from .tracker import (PlayerTracker, TrackingIdentities, _geometry, parse_players, preview_players,
                       stable_sequences)
 from .reporting import build_analysis_report, export_report
 from .segmentation import SegmentationConfig, refine_impacts, segment_strokes
-from .video import make_synthetic_video, probe_video, read_video, write_annotated_video
+from .video import make_synthetic_video, probe_video, read_video, video_encoder, write_annotated_video
 
 
 def _compare(stroke, metric, references, template):
@@ -112,11 +113,20 @@ def _player_report(number, sequence, strokes, metrics, references, template):
 
 def _finish(path, out_dir, sequences, info, config, target_players, ball, started,
             court, reference=None, ref_ball=None, *, measured=None, timeline=None,
-            clip_summary=None, scenes=(), rallies=(), stage_timings=None, warnings=()):
+            clip_summary=None, scenes=(), rallies=(), stage_timings=None, warnings=(),
+            progress_callback=None):
     requested = parse_players(target_players)
     if requested and set(requested) - sequences.keys():
         raise ValueError(f"未检测到指定球员，可用编号为 {sorted(k for k in sequences if k)}")
-    selected = {k: sequences[k] for k in requested} if requested else sequences
+    if requested:
+        selected = {k: sequences[k] for k in requested}
+    elif config.preview_ids:
+        # A preview selection is an explicit identity lock.  Ignore the
+        # tracker fallback slot 0 when the requested IDs are available.
+        selected = {k: sequences[k] for k in config.preview_ids if k in sequences}
+        selected = selected or sequences
+    else:
+        selected = sequences
     first = next(iter(selected.values()))
     info.update(compute_mode=config.mode, target_players=target_players)
     strokes, metrics = measured if measured is not None else _measure(selected, ball)
@@ -161,11 +171,23 @@ def _finish(path, out_dir, sequences, info, config, target_players, ball, starte
     if timeline is None or timeline.frame_count or clip_summary["export_mode"] == "full":
         scope = (dict(timeline=timeline, export_mode=clip_summary["export_mode"], scenes=scenes,
                       rallies=rallies) if timeline is not None else {})
+        export_callback = None
+        if progress_callback is not None:
+            def export_callback(update):
+                # The video writer reports 0-100 within the export stage.
+                emit_percent = 82.0 + 14.0 * min(100.0, max(0.0, update.percent)) / 100.0
+                progress_callback(ProgressUpdate(
+                    emit_percent, "标注视频导出编码", update.message,
+                    update.current, update.total, update.fps, update.eta_sec))
         annotated = write_annotated_video(path, output / "annotated.mp4", first, main.strokes,
                                           sequences=selected, strokes_by_player=strokes, ball=ball,
                                           court=court, locked_players=info.get("locked_players", ()),
-                                          use_pipeline=config.use_pipeline, **scope)
+                                          use_pipeline=config.use_pipeline,
+                                          encoder_preference=config.encoder_preference,
+                                          progress_callback=export_callback, **scope)
         report.output_files["annotated_video"] = str(annotated)
+        info["video_encoder"] = video_encoder(annotated) or "unknown"
+        report.metadata["video_encoder"] = info["video_encoder"]
     elapsed = perf_counter() - started
     report.metadata.update(total_seconds=elapsed, total_fps=report.frame_count/elapsed)
     if stage_timings is not None:
@@ -217,12 +239,15 @@ def _timed(timings, name):
 
 
 def _analyze_clip(path, config, backend, info, court, *, enable_reid, track_ball, table,
-                  ball_detector_factory, session, span, context, timings, fallback, **options):
+                  ball_detector_factory, session, span, context, timings, fallback,
+                  progress_callback=None, **options):
     start = perf_counter()
     with _timed(timings, "pose"):
-        sequences, _ = scheduled_analysis(path, config, backend, info, court=court,
-                                          enable_reid=enable_reid, frame_span=span, session=session,
-                                          tracking_context=context, **options)
+        schedule_options = dict(court=court, enable_reid=enable_reid, frame_span=span,
+                                session=session, tracking_context=context, **options)
+        if progress_callback is not None:
+            schedule_options["progress_callback"] = progress_callback
+        sequences, _ = scheduled_analysis(path, config, backend, info, **schedule_options)
     if (not context or context["identities"].anchor is None) and set(config.preview_ids) - sequences.keys():
         raise ValueError("首帧未检测到所选编号，请重新预览并选择球员")
     if config.refine_pose:
@@ -240,7 +265,7 @@ def _analyze_clip(path, config, backend, info, court, *, enable_reid, track_ball
     return sequences, ball
 
 
-def _scan(path, video, clip, span, cached):
+def _scan(path, video, clip, span, cached, progress_callback=None):
     if (cached is not None and cached.video == video and cached.scenes and cached.rallies
             and (not cached.video_path or Path(cached.video_path).resolve() == Path(path).resolve())
             and all(items[0].start_frame <= span.start_frame and items[-1].end_frame >= span.end_frame
@@ -260,7 +285,9 @@ def _scan(path, video, clip, span, cached):
         return VideoScanResult(video, [scene], [rally])
     from .rally import scan_video_segments
     base = replace(clip, selected_rallies=None, force_keep_spans=None, scene_mode="all_valid")
-    return scan_video_segments(path, clip_config=base)
+    if progress_callback is None:
+        return scan_video_segments(path, clip_config=base)
+    return scan_video_segments(path, clip_config=base, progress_callback=progress_callback)
 
 
 def _clip_plan(scan, clip, bounds):
@@ -545,7 +572,7 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                   template="auto", *, compute_config=None, target_players="all",
                   enable_reid=False, track_ball=True, table=None, ball_detector_factory=None,
                   clip_config=None, scan_result=None, preview_anchor=None,
-                  **pose_options) -> AnalysisReport:
+                  progress_callback=None, **pose_options) -> AnalysisReport:
     if template not in ("auto", "forehand", "backhand"):
         raise ValueError("模板仅支持 auto、forehand 或 backhand")
     if reference_video is not None and template != "auto":
@@ -555,6 +582,11 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
         raise ValueError("请换一个输出目录，以免覆盖原视频")
     requested = parse_players(target_players)
     config = compute_config or ComputeConfig()
+    def emit(update):
+        if progress_callback is not None:
+            progress_callback(update)
+
+    emit(ProgressUpdate(0.0, "准备分析", "开始分析视频", 0, 0, 0.0, None))
     legacy_selection = clip_config is None and scan_result is None and preview_anchor is None
     clip = clip_config or ClipConfig(skip_mode="smart" if scan_result is not None else "off")
     info = dict(template=template, enable_reid=enable_reid, smooth_landmarks=config.smooth_landmarks,
@@ -566,8 +598,17 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
     with _timed(timings, "scan"):
         video = probe_video(video_path)
         bounds = clip.frame_span(video)
-        scan = _scan(video_path, video, clip, bounds, scan_result)
+        scan_callback = None
+        if progress_callback is not None:
+            def scan_callback(update):
+                if update.percent <= 15.0:
+                    emit(update)
+                else:
+                    emit(ProgressUpdate(min(20.0, update.percent), update.stage, update.message,
+                                        update.current, update.total, update.fps, update.eta_sec))
+        scan = _scan(video_path, video, clip, bounds, scan_result, scan_callback)
         scenes, rallies, segments, timeline = _clip_plan(scan, clip, bounds)
+    emit(ProgressUpdate(15.0, "台网与球员锚点标定", "扫描与剪辑规划完成", 0, 0, 0.0, None))
     warnings = list(scan.warnings)
     if not segments:
         warnings.append("所选范围内没有保留的回合")
@@ -605,6 +646,7 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                 scene_table, manual_roi, scope, warnings)
             scene.has_table = scene.court.source != "fallback" and scene.court.table_bbox is not None
             scene.table_confidence = scene.court.confidence
+    emit(ProgressUpdate(20.0, "台网与球员锚点标定", "台网与球员锚点标定完成", 0, 0, 0.0, None))
 
     fallback, local_results, segment_info = [], {}, {}
     reference = ref_ball = None
@@ -645,6 +687,8 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
             order.sort(key=lambda i: not _is_realtime(segments[i][2]))
         options = dict(enable_reid=enable_reid, track_ball=track_ball, session=session,
                        ball_detector_factory=ball_detector_factory, timings=timings, fallback=fallback, **pose_options)
+        pose_total = sum(len(item[0]) for item in segments)
+        pose_done = 0
         for ordinal, index in enumerate(order):
             span, _, scene = segments[index]
             segment_config = config if ordinal == 0 and preview_anchor is None else replace(config, preview_ids=())
@@ -654,9 +698,27 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                 context["scene_anchor"] = scene_anchors[scene.scene_id]
             current = segment_info[index] = {}
             decode_span = None if span.start_frame == 0 and span.end_frame == video.frame_count else span
+            def clip_progress(update, base=pose_done):
+                if progress_callback is None:
+                    return
+                local_total = update.total or len(span)
+                local_current = min(local_total, max(0, update.current))
+                current = min(pose_total, base + local_current)
+                ratio = current / pose_total if pose_total else 1.0
+                percent = 20.0 + 52.0 * ratio
+                fps_value = update.fps
+                eta = update.eta_sec
+                if pose_total and fps_value > 0:
+                    eta = (pose_total - current) / fps_value
+                emit(ProgressUpdate(min(72.0, max(20.0, percent)),
+                                    "GPU/CPU 姿态估计与球路追踪", update.message,
+                                    current, pose_total, fps_value, eta))
             players, ball = _analyze_clip(video_path, segment_config, backend, current, scene.court,
                                           table=table if scene is calibration_scene else None,
-                                          span=decode_span, context=context, **options)
+                                          span=decode_span, context=context,
+                                          progress_callback=clip_progress if progress_callback is not None else None,
+                                          **options)
+            pose_done += len(span)
             if current.get("identity_ambiguous"):
                 scene.identity_ambiguous = True
             local_results[index] = players, ball
@@ -703,6 +765,7 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
             results[index] = players, ball, strokes, metrics
         _classify_segments(segments, results, rallies, first_impacts)
         sequences, ball, measured = _combine_segments(video, segments, results, scenes, rallies)
+    emit(ProgressUpdate(82.0, "分拍与技术识别", "指标、DTW 与技术识别完成", pose_total, pose_total, 0.0, None))
     if config.enable_api_stroke_refiner:
         with _timed(timings, "api_stroke_refiner"):
             strokes, _ = measured
@@ -729,9 +792,14 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                    preset=clip.preset)
     court = (primary.court if primary is not None and primary.court is not None else
              next((scene.court for scene in scenes if scene.court is not None), None))
-    return _finish(video_path, out_dir, sequences, info, config, target_players, ball, started,
+    emit(ProgressUpdate(82.0, "标注视频导出编码", "开始导出标注视频", pose_total, pose_total, 0.0, None))
+    report = _finish(video_path, out_dir, sequences, info, config, target_players, ball, started,
                    court, reference, ref_ball, measured=measured, timeline=timeline, clip_summary=summary,
-                   scenes=scenes, rallies=rallies, stage_timings=timings, warnings=warnings)
+                   scenes=scenes, rallies=rallies, stage_timings=timings, warnings=warnings,
+                   progress_callback=progress_callback)
+    emit(ProgressUpdate(96.0, "报告与图表生成完成", "报告与图表已生成", pose_total, pose_total, 0.0, None))
+    emit(ProgressUpdate(100.0, "报告与图表生成完成", "分析完成", pose_total, pose_total, 0.0, 0.0))
+    return report
 
 
 def _synthetic_sequence(frame_count: int = 90) -> PoseSequence:
@@ -776,10 +844,17 @@ def _demo_player(right):
     return PoseSequence(frames, 30, 640, 480)
 
 
-def demo(out_dir="out_demo", *, target_players="all", enable_reid=False, track_ball=True) -> AnalysisReport:
+def demo(out_dir="out_demo", *, target_players="all", enable_reid=False, track_ball=True,
+         progress_callback=None) -> AnalysisReport:
+    def emit(update):
+        if progress_callback is not None:
+            progress_callback(update)
+
     started = perf_counter()
+    emit(ProgressUpdate(0.0, "准备分析", "开始生成演示视频", 0, 90, 0.0, None))
     first, second = _demo_player(False), _demo_player(True)
     source = make_synthetic_video(Path(out_dir) / "demo.mp4", first, second)
+    emit(ProgressUpdate(20.0, "台网与球员锚点标定", "演示场景标定完成", 0, 90, 0.0, None))
     table = TableConfig(320, 264, 287, 400)
     court = detect_court(source, table, (120, 287, 520, 306))
     tracker = PlayerTracker(first.fps, enable_reid, court=court)
@@ -787,6 +862,13 @@ def demo(out_dir="out_demo", *, target_players="all", enable_reid=False, track_b
     for i, _, image in read_video(source):
         poses = [first.frames[i], second.frames[i]]
         history.append(tracker.update(i, poses[::-1] if i % 2 else poses, image))
+        if progress_callback is not None:
+            elapsed = max(perf_counter() - started, 1e-9)
+            fps = len(history) / elapsed
+            eta = (90 - len(history)) / fps if fps > 0 else None
+            emit(ProgressUpdate(20.0 + 52.0 * len(history) / 90.0,
+                                "GPU/CPU 姿态估计与球路追踪",
+                                f"已处理 {len(history)} / 90 帧", len(history), 90, fps, eta))
     info = dict(mode="synthetic-demo", template="auto", pose_device="synthetic",
                 backend="synthetic", enable_reid=enable_reid)
     sequences = stable_sequences(history, first.fps, first.width, first.height,
@@ -795,7 +877,12 @@ def demo(out_dir="out_demo", *, target_players="all", enable_reid=False, track_b
                 ball_backend="motion_cpu" if track_ball else "off")
     ball = (detect_ball(source, first, table, court=court, players=sequences, info=info)
             if track_ball else None)
-    return _finish(source, out_dir, sequences, info, ComputeConfig(), target_players, ball, started, court)
+    emit(ProgressUpdate(82.0, "分拍与技术识别", "技术识别完成", 90, 90, 0.0, None))
+    report = _finish(source, out_dir, sequences, info, ComputeConfig(), target_players, ball, started, court,
+                     progress_callback=progress_callback)
+    emit(ProgressUpdate(96.0, "报告与图表生成完成", "报告与图表已生成", 90, 90, 0.0, None))
+    emit(ProgressUpdate(100.0, "报告与图表生成完成", "演示分析完成", 90, 90, 0.0, 0.0))
+    return report
 
 
 run_demo = demo

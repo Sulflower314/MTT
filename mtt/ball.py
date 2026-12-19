@@ -1,6 +1,7 @@
 """乒乓球追踪与二维运动估计，所有点均用像素坐标。"""
 
 import math
+from time import perf_counter
 from collections import deque
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -12,7 +13,7 @@ from zipfile import BadZipFile, ZipFile
 import cv2
 import numpy as np
 
-from .models import BallDiagnostics, BallPoint, BallTrack, ComputeConfig
+from .models import BallDiagnostics, BallPoint, BallTrack, ComputeConfig, ProgressUpdate
 from .runtime import load_yolo, predict_yolo
 from .video import read_video
 
@@ -1015,7 +1016,7 @@ def _distinct_frames(frames):
 
 
 def track_ball(path, sequence, table=None, detector=None, *, court=None, players=None,
-               config=None, info=None, frame_span=None):
+               config=None, info=None, frame_span=None, progress_callback=None):
     """使用调用方提供的检测器。省略检测器时沿用旧的 CPU 默认行为。"""
     detector = MotionDetector() if detector is None else detector
     config = config or ComputeConfig()
@@ -1030,8 +1031,20 @@ def track_ball(path, sequence, table=None, detector=None, *, court=None, players
     if frame_span is not None:
         from .video import read_video_range
         source = read_video_range(path, frame_span.start_frame, frame_span.end_frame)
+        total_frames = len(frame_span) if progress_callback is not None else 0
     else:
         source = read_video(path)
+        total_frames = 0
+        if progress_callback is not None:
+            try:
+                from .video import probe_video
+                total_frames = probe_video(path).frame_count
+            except Exception:
+                total_frames = 0
+    started = perf_counter()
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate(0.0, "GPU/CPU 姿态估计与球路追踪", "开始球路追踪", 0,
+                                         total_frames, 0.0, None))
     with closing(source):
         local = ((i, i / sequence.fps, image) for i, (_, _, image) in enumerate(source))
         # 自定义逐帧检测器沿用逐帧输入契约。内置运动分支依赖不同的画面。
@@ -1069,6 +1082,18 @@ def track_ball(path, sequence, table=None, detector=None, *, court=None, players
                         if not any(near(xy) for xy, *_ in filters.accepted):
                             filters.add(roi_detect(image, center), near=near, roi=True)
                 search.update(index, filters.finish())
+            if progress_callback is not None:
+                current = diagnostics.total_frames
+                elapsed = max(perf_counter() - started, 1e-9)
+                speed = current / elapsed
+                eta = ((total_frames - current) / speed
+                       if total_frames and speed > 0 else None)
+                percent = 100.0 * current / total_frames if total_frames else 0.0
+                progress_callback(ProgressUpdate(min(100.0, max(0.0, percent)),
+                                                 "GPU/CPU 姿态估计与球路追踪",
+                                                 f"球路已处理 {current} / {total_frames} 帧" if total_frames
+                                                 else f"球路已处理 {current} 帧",
+                                                 current, total_frames, speed, eta))
     if frame_span is not None and diagnostics.total_frames != len(frame_span):
         raise RuntimeError("追球选区解码不完整")
     if search is None:
@@ -1082,6 +1107,11 @@ def track_ball(path, sequence, table=None, detector=None, *, court=None, players
     if info is not None:
         info["ball_diagnostics"] = {**asdict(diagnostics), "detection_rate": diagnostics.detection_rate}
         info["fp16_active"] = bool(info.get("fp16_active") or getattr(detector, "fp16_active", False))
+    if progress_callback is not None:
+        current = diagnostics.total_frames
+        elapsed = max(perf_counter() - started, 1e-9)
+        progress_callback(ProgressUpdate(100.0, "GPU/CPU 姿态估计与球路追踪", "球路追踪完成",
+                                         current, total_frames or current, current / elapsed, 0.0))
     return track
 
 

@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from .ball import BallTracker, create_detector
-from .models import ComputeConfig, CourtGeometry, Landmark, PoseFrame, PoseSequence
+from .models import ComputeConfig, CourtGeometry, Landmark, PoseFrame, PoseSequence, ProgressUpdate
 from .runtime import load_yolo, predict_yolo, run_pipeline
 from .video import read_video, video_fps
 
@@ -229,10 +229,18 @@ def _detect(detector, images):
 
 
 def _stream(path, estimator, detector, config, info, table, enable_reid, face_hook, court,
-            frame_span=None, tracking_context=None):
+            frame_span=None, tracking_context=None, progress_callback=None):
     from .tracker import PlayerTracker, stable_sequences
 
+    started = perf_counter()
     fps = video_fps(path)
+    total_frames = len(frame_span) if frame_span is not None and progress_callback is not None else 0
+    if progress_callback is not None and not total_frames:
+        try:
+            from .video import probe_video
+            total_frames = probe_video(path).frame_count
+        except Exception:
+            total_frames = 0
     tracker = (PlayerTracker(fps, enable_reid, face_hook, court=court) if court is not None
                else PlayerTracker(fps, enable_reid, face_hook))
     ball = BallTracker(fps, table) if detector is not None else None
@@ -243,6 +251,10 @@ def _stream(path, estimator, detector, config, info, table, enable_reid, face_ho
     estimate_batch = getattr(estimator, "estimate_batch", None)
     size = config.batch_size if estimate_batch or hasattr(detector, "detect_batch") else 1
     info["batch_size"] = 0
+
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate(0.0, "GPU/CPU 姿态估计与球路追踪", "开始处理帧", 0,
+                                         total_frames, 0.0, None))
 
     def infer(batch):
         nonlocal last_ms, elapsed
@@ -280,6 +292,18 @@ def _stream(path, estimator, detector, config, info, table, enable_reid, face_ho
             history.append(tracker.update(index, frames, image))
             if ball:
                 ball.update(index, image, candidates[j])
+        if progress_callback is not None:
+            current = len(history)
+            elapsed_now = max(perf_counter() - started, 1e-9)
+            current_fps = current / elapsed_now
+            eta = ((total_frames - current) / current_fps
+                   if total_frames and current_fps > 0 else None)
+            percent = (100.0 * current / total_frames if total_frames else 0.0)
+            progress_callback(ProgressUpdate(min(100.0, max(0.0, percent)),
+                                             "GPU/CPU 姿态估计与球路追踪",
+                                             f"已处理 {current} / {total_frames} 帧" if total_frames
+                                             else f"已处理 {current} 帧",
+                                             current, total_frames, current_fps, eta))
 
     run_pipeline(_batches(path, size, frame_span, fps), infer, consume, config.use_pipeline)
     if frame_span is not None and len(history) != len(frame_span):
@@ -295,6 +319,10 @@ def _stream(path, estimator, detector, config, info, table, enable_reid, face_ho
     if not sequences:
         empty = [PoseFrame(i, i/fps, [], width, height) for i in range(len(history))]
         sequences = {0: PoseSequence(empty, fps, width, height)}
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate(100.0, "GPU/CPU 姿态估计与球路追踪", "姿态与球路处理完成",
+                                         len(history), total_frames or len(history),
+                                         len(history) / max(perf_counter() - started, 1e-9), 0.0))
     return sequences, ball.finish() if ball else None
 
 
@@ -362,7 +390,7 @@ class InferenceSession(ExitStack):
 def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_hook=None,
                        track_ball=False, table=None, ball_detector_factory=None,
                        court: CourtGeometry | None = None, frame_span=None, session=None,
-                       tracking_context=None, **options):
+                       tracking_context=None, progress_callback=None, **options):
     start = perf_counter()
     gpu = config.mode in ("gpu", "hybrid") and config.pose_device != "cpu"
     if gpu or (track_ball and config.mode in ("gpu", "hybrid") and config.ball_device != "cpu"
@@ -399,7 +427,8 @@ def scheduled_analysis(path, config, backend, info, *, enable_reid=False, face_h
                         estimator = _estimator(name, gpu, config, info, options)
                         stack.callback(estimator.close)
                 result = _stream(path, estimator, detector, config, info, table, enable_reid,
-                                 face_hook, court, frame_span, tracking_context)
+                                 face_hook, court, frame_span, tracking_context,
+                                 progress_callback)
                 active = gpu or info["ball_device"] == "gpu"
                 info.update(gpu_name=info.get("gpu_status", {}).get("gpu_name") if active else None,
                             fp16_active=bool((gpu and getattr(estimator, "fp16_active", False)) or

@@ -268,9 +268,20 @@ def api_key_scope(key: str):
         _session_key.reset(token)
 
 
+def infer_model_vision(provider: str, model: str, explicit: bool | None = None) -> bool:
+    """根据提供商、模型名与显式覆盖判断模型是否支持图像输入。"""
+    if explicit is not None:
+        return bool(explicit)
+    model_low = (model or "").strip().lower()
+    if provider == "deepseek" or model_low.startswith(
+            ("deepseek-chat", "deepseek-reasoner", "gpt-3.5", "o1-mini", "codex-auto-review")):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class ApiProviderConfig:
-    provider: Literal["openai", "deepseek", "custom"] = "openai"
+    provider: Literal["openai", "sub2api", "deepseek", "custom"] = "openai"
     base_url: str = ""
     model: str = ""
     api_key_env: str = ""
@@ -279,20 +290,18 @@ class ApiProviderConfig:
     def __post_init__(self):
         presets = {
             "openai": ("https://api.openai.com/v1", "gpt-4o-mini", "OPENAI_API_KEY"),
+            "sub2api": ("", "gpt-6.2-sol", "SUB2API_API_KEY"),
             "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat", "DEEPSEEK_API_KEY"),
             "custom": ("", "", "MTT_API_KEY"),
         }
         if self.provider not in presets:
-            raise ValueError("API 提供商须为 openai、deepseek 或 custom")
+            raise ValueError("API 提供商须为 openai、sub2api、deepseek 或 custom")
         for name, default in zip(("base_url", "model", "api_key_env"), presets[self.provider]):
             object.__setattr__(self, name, getattr(self, name).strip() or default)
 
     @property
     def supports_vision(self) -> bool:
-        if self.vision_capable is not None:
-            return self.vision_capable
-        return self.provider != "deepseek" and not self.model.lower().startswith(
-            ("deepseek-chat", "deepseek-reasoner", "gpt-3.5", "o1-mini"))
+        return infer_model_vision(self.provider, self.model, self.vision_capable)
 
     def get_key(self) -> str:
         return _session_key.get() or os.environ.get(self.api_key_env, "").strip()
@@ -311,6 +320,27 @@ class BallDiagnostics:
     @property
     def detection_rate(self) -> float:
         return self.detected_frames / self.total_frames if self.total_frames else 0.0
+
+
+def default_compute_mode() -> Literal["cpu", "hybrid"]:
+    """Return the preferred interactive mode, safely falling back to CPU."""
+    try:
+        import torch
+
+        return "hybrid" if bool(torch.cuda.is_available()) else "cpu"
+    except Exception:
+        return "cpu"
+
+
+@dataclass(frozen=True)
+class ProgressUpdate:
+    percent: float
+    stage: str
+    message: str = ""
+    current: int = 0
+    total: int = 0
+    fps: float = 0.0
+    eta_sec: float | None = None
 
 
 @dataclass(frozen=True)
@@ -343,6 +373,8 @@ class ComputeConfig:
     api_provider: ApiProviderConfig | None = None
     enable_api_calibration: bool = False
     enable_api_stroke_refiner: bool = False
+    # auto selects NVENC, libx264, or the OpenCV fallback during export.
+    encoder_preference: Literal["auto", "h264_nvenc", "libx264", "opencv"] = "auto"
 
     @property
     def api(self) -> ApiProviderConfig:
@@ -374,6 +406,8 @@ class ComputeConfig:
                 raise ValueError(f"未注册的球检测后端：{self.ball_backend}")
         if self.mode not in ("cpu", "gpu", "api", "hybrid"):
             raise ValueError("计算模式无效")
+        if self.encoder_preference not in ("auto", "h264_nvenc", "libx264", "opencv"):
+            raise ValueError("视频编码器偏好无效")
         for device in (self.pose_device, self.ball_device):
             if device not in ("auto", "cpu", "gpu"):
                 raise ValueError("设备仅支持 auto、cpu、gpu")

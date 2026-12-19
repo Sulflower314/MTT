@@ -1,4 +1,14 @@
-# MTT V5 架构与接口
+# MTT V6 架构与接口
+
+## V6 原生 Web 工作台、硬件编解码与 API 智能探测
+
+- **原生 Starlette Web Studio（`mtt/web/server.py`、`mtt/web/jobs.py`）**：通过 `python -m mtt web` 启动本地单页工作台，前后端接口严格遵循 [`docs/WEB_API_CONTRACT.md`](WEB_API_CONTRACT.md)。提供本机视频零拷贝直开（`POST /api/videos/open-local`）、完整支持 HTTP `Range` (`206 Partial Content`) 的原片与标注视频流式服务、任意帧台网与候选球员预览（`POST /api/videos/{id}/preview`），以及异步任务管理器 `JobManager`（`scan`、`analyze`、`demo`，支持 `ProgressUpdate` `0% ~ 100%` 单调进度轮询与任务取消，并在完成时附带完整 `players_view`、`overview_lines` 与下载 `urls`）。
+- **RTX 5070 Ti 实时遥测与 H.264 硬编直出（`mtt/gpu_monitor.py`、`mtt/video.py`）**：`query_gpu_status()` 惰性探测 CUDA、NVML（核心/编解码利用率、显存、功耗、温度）与本地 FFmpeg `h264_nvenc` 可用性，无独显环境始终返回稳定零值结构。视频读取优先启用 `cv2.CAP_FFMPEG`；标注视频导出通过 `_FFmpegWriter` 按 `ComputeConfig.encoder_preference`（`auto` 优先 `h264_nvenc` → `libx264` → OpenCV 回退）直出带 `-movflags +faststart` 的 `yuv420p` H.264 MP4，浏览器无需二次转码 WebM 即可即点即播。
+- **`Sub2API` 无硬编码内存解析（`mtt/models.py`、`mtt/api_calibration.py`）**：`ApiProviderConfig.provider` 扩展为 `("openai", "sub2api", "deepseek", "custom")`，其中 `"sub2api"` 预设默认 `base_url=""`、`model="gpt-6.2-sol"`、`api_key_env="SUB2API_API_KEY"`，绝不在代码或配置中硬编码任何网关域名。`_resolve_runtime_provider(provider)` 仅在请求当刻于内存中按优先级解析：
+  - Base URL：`provider.base_url` → `SUB2API_BASE_URL` 环境变量 → `~/.codex/config.toml` `[model_providers.custom].base_url`（标准库 `tomllib` 安全解析，URL 无路径时自动补齐 `/v1`）；
+  - API Key：`api_key_scope` 会话临时密钥 → `provider.api_key_env` 环境变量 → `~/.codex/config.toml` `[model_providers.custom].experimental_bearer_token`；
+  - Extra Headers：当命中本机 `~/.codex/config.toml` 且配置了 `http_headers` 时，仅在当次 HTTP 请求头中合并；所有从本机配置读取的 URL、Token 与 Header 值均不会进入返回结构、异常消息、日志或导出报告 `metadata`。
+- **API 测活、模型拉取与视觉能力推断（`infer_model_vision`、`probe_api_provider`、`POST /api/system/api-probe`）**：`infer_model_vision(provider, model, explicit)` 统一判断模型多模态能力（`deepseek` 提供商及 `deepseek-chat`、`deepseek-reasoner`、`gpt-3.5*`、`o1-mini*`、`codex-auto-review*` 等前缀判定为纯文本 `False`）。`probe_api_provider(provider, verify_vision=False)` 请求 `/models`（遇 404/405 自动回退轻量 `ping` 对话）获取模型列表与每个模型的视觉能力标签；当 `verify_vision=True` 时发送 64×64 浅灰测试 JPEG 实测图像输入，若抛出 `VisionUnsupported` 则自动将 `supports_vision` 置为 `False`，并返回精确的 `unlocked_features`、`locked_features` 与 `vision_warning` 供 Web Studio 与 Streamlit 同步禁用看图标定控件、提示纯文本能力边界。
 
 ## V5 增强接口
 

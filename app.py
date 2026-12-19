@@ -1,6 +1,7 @@
 """MTT 本地 Streamlit 界面。"""
 
 from dataclasses import replace
+import inspect
 from math import ceil
 from pathlib import Path
 from uuid import uuid4
@@ -11,7 +12,10 @@ import streamlit as st
 
 from mtt import video as video_tools
 from mtt.pipeline import analyze_video, demo
-from mtt.models import ApiProviderConfig, ClipConfig, ComputeConfig, FrameSpan, api_key_scope, skipped_idle_seconds
+from mtt.models import (
+    ApiProviderConfig, ClipConfig, ComputeConfig, FrameSpan, ProgressUpdate, api_key_scope,
+    default_compute_mode, skipped_idle_seconds,
+)
 from mtt.ball import TableConfig, ball_backend_names
 from mtt.tracker import preview_players
 from mtt.reporting import (
@@ -19,6 +23,7 @@ from mtt.reporting import (
     rally_table, scene_table, technique_distribution_table, technique_name, technique_source_label,
 )
 from mtt.video import make_web_preview
+from mtt.gpu_monitor import query_gpu_status
 
 CHOICES = {"自动匹配正反手": "auto", "内置正手攻": "forehand",
            "内置反手攻": "backhand", "上传参考视频": "video"}
@@ -36,17 +41,75 @@ def _save_upload(upload, filename):
     return uploads[key]
 
 
+def _progress_callback(label):
+    """Create a Streamlit progress callback for pipeline ProgressUpdate values."""
+    bar = st.progress(0.0, text=label)
+
+    def update(value):
+        if isinstance(value, ProgressUpdate):
+            percent = value.percent
+            stage = value.stage
+            message = value.message
+            current = value.current
+            total = value.total
+            fps = value.fps
+            eta = value.eta_sec
+        elif isinstance(value, dict):
+            percent = value.get("percent", 0.0)
+            stage = value.get("stage", label)
+            message = value.get("message", "")
+            current = value.get("current", 0)
+            total = value.get("total", 0)
+            fps = value.get("fps", 0.0)
+            eta = value.get("eta_sec")
+        else:
+            return
+        details = f"{current}/{total}" if total else ""
+        if fps:
+            details += f" · {float(fps):.1f} FPS"
+        if eta is not None:
+            details += f" · ETA {max(0.0, float(eta)):.1f}s"
+        text = " ".join(part for part in (stage, message, details) if part)
+        try:
+            bar.progress(max(0.0, min(1.0, float(percent) / 100.0)), text=text or label)
+        except Exception:
+            # The pipeline may invoke callbacks from its worker thread during
+            # Streamlit AppTest or a server-side run.  Progress is best effort
+            # there because Streamlit elements require the script context.
+            return
+
+    return update
+
+
+def _supports_progress(function):
+    try:
+        return "progress_callback" in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return True
+
+
 def run_analysis(example, source, choice, reference, config, options):
     folder = Path("out") / "streamlit" / uuid4().hex
     folder.mkdir(parents=True)
+    callback = _progress_callback("开始分析")
     if example:
-        report = demo(folder, **options)
+        kwargs = dict(options)
+        if _supports_progress(demo):
+            kwargs["progress_callback"] = callback
+        report = demo(folder, **kwargs)
     else:
+        kwargs = dict(compute_config=config, **options)
+        if _supports_progress(analyze_video):
+            kwargs["progress_callback"] = callback
         report = analyze_video(source, folder, reference, template="auto" if choice == "video" else choice,
-                               compute_config=config, **options)
+                               **kwargs)
     try:
         annotated = report.output_files.get("annotated_video")
-        preview = make_web_preview(annotated, folder / "preview.webm") if annotated else None
+        encoder = str(report.metadata.get("video_encoder", "")).lower()
+        if annotated and encoder in {"h264_nvenc", "libx264", "h264"}:
+            preview = Path(annotated)
+        else:
+            preview = make_web_preview(annotated, folder / "preview.webm") if annotated else None
     except (OSError, RuntimeError, cv2.error):
         preview = None
     return report, preview
@@ -149,7 +212,9 @@ def show_result(report, preview):
             st.caption("所选范围内没有该球员的拍次。")
     with player:
         if preview:
-            st.video(str(preview), format="video/webm", start_time=seek_frame / timeline_report.fps)
+            is_h264 = str(report.metadata.get("video_encoder", "")).lower() in {"h264_nvenc", "libx264", "h264"}
+            st.video(str(preview), format="video/mp4" if is_h264 else "video/webm",
+                     start_time=seek_frame / timeline_report.fps)
         elif "annotated_video" in files:
             st.info("当前编码器无法生成网页预览，请下载标注视频。")
         if "annotated_video" in files:
@@ -186,6 +251,8 @@ def _timecode(seconds):
 
 def _clip_settings(source, info):
     st.header("1. 原片与分析范围")
+    if source and Path(source).exists():
+        st.video(str(source), start_time=0)
     st.caption(f"{info.width} × {info.height} · {info.fps:.2f} FPS · {info.frame_count} 帧"
                f" · {_timecode(info.duration_sec)}")
     state = st.session_state
@@ -386,9 +453,14 @@ def _show_preview(source, result, clip, config, table, token, recommend, passwor
                              enable_api_coach=False)
     signature = (source, frame, state[scene_key], scene_span, preview_config, table)
     manual = config.court_roi is not None or any(value is not None for value in vars(table).values())
-    request = st.button("用 API 标定当前帧台桌与球员", disabled=manual,
-                        help="清除手动台面与球网参数后可使用 API 标定。" if manual
-                        else "优先标定当前帧，可发送同机位的相邻帧校验。")
+    no_vision = not config.api.supports_vision
+    if manual:
+        cal_help = "清除手动台面与球网参数后可使用 API 标定。"
+    elif no_vision:
+        cal_help = "当前所选模型仅支持纯文本，无法进行看图标定；请切换支持多模态图像的模型。"
+    else:
+        cal_help = "优先标定当前帧，可发送同机位的相邻帧校验。"
+    request = st.button("用 API 标定当前帧台桌与球员", disabled=manual or no_vision, help=cal_help)
     if request:
         from mtt.api_calibration import calibrate_scene
 
@@ -445,8 +517,12 @@ def _prepare_video(source, config, options, analyze, password):
     scan_config = replace(clip, export_mode="compact", scene_mode="all_valid")
     key = (source, scan_config)
     if key not in caches and (scan or analyze or recommend):
+        callback = _progress_callback("正在扫描镜头切换与回合…")
         with st.spinner("正在扫描镜头切换与回合…"):
-            caches[key] = (scan_video_segments(source, clip_config=scan_config), uuid4().hex)
+            scan_kwargs = {"clip_config": scan_config}
+            if _supports_progress(scan_video_segments):
+                scan_kwargs["progress_callback"] = callback
+            caches[key] = (scan_video_segments(source, **scan_kwargs), uuid4().hex)
     if key not in caches:
         st.caption("扫描后可查看跳过段、恢复回合并预览推荐帧。")
         return None
@@ -469,11 +545,19 @@ def _prepare_video(source, config, options, analyze, password):
 
 def _api_settings(mode):
     with st.expander("API 智能增强"):
-        presets = {"OpenAI 通用": "openai", "DeepSeek": "deepseek", "自定义": "custom"}
+        presets = {
+            "OpenAI 通用": "openai",
+            "Sub2API (GPT)": "sub2api",
+            "DeepSeek": "deepseek",
+            "自定义": "custom",
+        }
         name = presets[st.selectbox("API 提供商", list(presets))]
         preset = ApiProviderConfig(provider=name)
-        url = st.text_input("API Base URL", value=preset.base_url, key=f"api-url-{name}")
-        model = st.text_input("API Model", value=preset.model, key=f"api-model-{name}")
+        url_placeholder = "留空自动读取 SUB2API_BASE_URL 或本机配置" if name == "sub2api" else ""
+        url = st.text_input("API Base URL", value=preset.base_url, placeholder=url_placeholder,
+                            key=f"api-url-{name}")
+        model_key = f"api-model-{name}"
+        model = st.text_input("API Model", value=preset.model, key=model_key)
         env = st.text_input("API Key 环境变量名", value=preset.api_key_env, key=f"api-env-{name}")
         modes = {"自动判断": None, "仅文本": False, "支持图片": True}
         vision = modes[st.selectbox("模型图像能力", list(modes), key=f"vision-{name}")]
@@ -481,7 +565,65 @@ def _api_settings(mode):
                                      vision_capable=vision)
         password = st.text_input("API Key", type="password", key=f"api-password-{hash((name, provider.base_url))}",
                                  help="临时密钥仅用于当前网页会话。留空时读取指定的环境变量。")
-        calibrate = st.checkbox("API 关键帧标定球桌与球员")
+        probe_state_key = f"api-probe-result-{name}"
+        picked_model_key = f"api-picked-model-{name}"
+        if st.button("测试连接并获取模型列表", key=f"api-probe-btn-{name}"):
+            from mtt.api_calibration import probe_api_provider
+
+            with api_key_scope(password):
+                st.session_state[probe_state_key] = probe_api_provider(provider)
+        probe_res = st.session_state.get(probe_state_key)
+        if probe_res:
+            if probe_res.get("connected"):
+                models_list = list(probe_res.get("models") or [])
+                local_note = " · 已识别本机配置" if (probe_res.get("local_config_detected") and not url.strip()) else ""
+                st.success(f"连接成功 · {probe_res.get('latency_ms', 0):.0f} ms · "
+                           f"获取到 {len(models_list)} 个模型{local_note}")
+                if models_list:
+                    options_list = ([model, *models_list]
+                                    if model and model not in models_list else models_list)
+                    default_idx = options_list.index(model) if model in options_list else 0
+
+                    def _sync_picked_model(mk=model_key, pk=picked_model_key):
+                        chosen = st.session_state.get(pk, "")
+                        if chosen:
+                            st.session_state[mk] = chosen
+
+                    picked = st.selectbox("选择已获取的模型", options_list, index=default_idx,
+                                          key=picked_model_key, on_change=_sync_picked_model)
+                    if picked and picked != provider.model:
+                        provider = ApiProviderConfig(provider=name, base_url=url, model=picked,
+                                                     api_key_env=env, vision_capable=vision)
+            else:
+                st.error(probe_res.get("error") or "API 连接测试失败。")
+
+        probe_vision = None
+        if probe_res and probe_res.get("connected") and vision is None:
+            caps = probe_res.get("model_capabilities") or {}
+            if provider.model in caps and isinstance(caps[provider.model].get("vision"), bool):
+                probe_vision = caps[provider.model]["vision"]
+            elif (probe_res.get("selected_model") == provider.model
+                  and isinstance(probe_res.get("supports_vision"), bool)):
+                probe_vision = probe_res["supports_vision"]
+        vision_ok = probe_vision if probe_vision is not None else provider.supports_vision
+        if not vision_ok and provider.supports_vision:
+            provider = replace(provider, vision_capable=False)
+        if not vision_ok:
+            warning_msg = (
+                (probe_res.get("vision_warning") if probe_res else None)
+                or "当前模型仅支持纯文本（无多模态图片输入），无法解锁「API 关键帧台桌与球员看图标定」"
+                   "和「多拍画面三联图视觉技术精判」；台桌与球员将自动由本地识别，"
+                   "API 仅用于技术数值复核与教练点评。"
+            )
+            st.warning(warning_msg)
+
+        cal_key = f"api-calibrate-{name}"
+        if not vision_ok:
+            st.session_state[cal_key] = False
+        calibrate = st.checkbox("API 关键帧标定球桌与球员", value=False, key=cal_key,
+                                disabled=not vision_ok)
+        if not vision_ok:
+            calibrate = False
         strokes = st.checkbox("API 细粒度技术识别")
         st.caption("视觉标定发送少量完整画面，视觉精判发送球员裁剪图。仅文本模式只发送结构化特征。")
         coach_allowed = mode in ("api", "hybrid")
@@ -496,7 +638,20 @@ def main():
     st.title("MTT · 乒乓球动作分析")
     with st.sidebar:
         modes = {"CPU": "cpu", "GPU": "gpu", "API": "api", "混合": "hybrid"}
-        mode = modes[st.selectbox("计算模式", list(modes))]
+        default_mode = default_compute_mode()
+        mode_names = list(modes)
+        default_index = [value for value in modes.values()].index(default_mode) if default_mode in modes.values() else 0
+        mode = modes[st.selectbox("计算模式", mode_names, index=default_index)]
+        try:
+            gpu_status = query_gpu_status()
+            gpu_info = gpu_status.get("gpu", {})
+            if gpu_status.get("cuda_available") and gpu_info.get("name"):
+                st.caption(f"GPU {gpu_info['name']} · 利用率 {gpu_info.get('gpu_util', 0):.0f}% · "
+                           f"显存 {gpu_info.get('memory_used_mb', 0):.0f}/{gpu_info.get('memory_total_mb', 0):.0f} MB")
+            else:
+                st.caption("GPU 未检测到，当前使用 CPU 模式")
+        except Exception as exc:
+            st.caption(f"GPU 状态不可用: {exc}")
         with st.expander("高级性能"):
             gpu = mode in ("gpu", "hybrid")
             batch_size = st.number_input("Batch 大小", 1, 64, 16, disabled=not gpu)
@@ -518,7 +673,13 @@ def main():
             ball_size = st.number_input("球推理尺寸", 32, 3072, 1280, 32, disabled=not gpu)
             ball_conf = st.slider("球置信度", 0., 1., .15, disabled=not gpu)
         password, api_options = _api_settings(mode)
-        config = ComputeConfig(mode=mode, gpu_weights=weights.strip() or None,
+        # Keep the Streamlit workflow compatible with all registered local
+        # backends.  Users can still select GPU mode and supply GPU weights,
+        # while a missing local model uses the CPU backend safely.
+        default_weights = Path("models") / "yolo11l-pose.pt"
+        pose_device = ("gpu" if mode in ("gpu", "hybrid")
+                       and (weights.strip() or default_weights.is_file()) else "cpu")
+        config = ComputeConfig(mode=mode, pose_device=pose_device, gpu_weights=weights.strip() or None,
                                pose_imgsz=pose_size, pose_conf=pose_conf, ball_imgsz=ball_size,
                                ball_conf=ball_conf, max_players=max_players, smooth_landmarks=smooth,
                                refine_pose=refine, ball_roi_zoom=zoom,

@@ -1,6 +1,10 @@
 """流式视频读写、骨架和阶段标注。"""
 
 import math
+import os
+import subprocess
+import time
+import shutil
 from bisect import bisect_right
 from contextlib import contextmanager
 from operator import attrgetter
@@ -11,6 +15,15 @@ import numpy as np
 
 from .runtime import run_pipeline
 from .models import FrameSpan, MEDIAPIPE_LANDMARK_NAMES, PoseSequence, VideoInfo
+
+_VIDEO_ENCODERS = {}
+_NVENC_RUNTIME = None
+_X264_RUNTIME = None
+
+
+def video_encoder(path):
+    """Return the encoder selected for a previously exported video."""
+    return _VIDEO_ENCODERS.get(str(Path(path).resolve()))
 
 BONES = ((11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23),
          (12, 24), (23, 24), (23, 25), (25, 27), (24, 26), (26, 28),
@@ -30,7 +43,13 @@ STROKE_OVERLAYS = {
 def _capture(path):
     if not Path(path).is_file():
         raise RuntimeError(f"找不到视频：{path}")
-    cap = cv2.VideoCapture(str(path))
+    try:
+        cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
+    except (TypeError, AttributeError):
+        cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        cap.release()
+        cap = cv2.VideoCapture(str(path))
     try:
         if not cap.isOpened():
             raise RuntimeError(f"无法打开视频：{path}")
@@ -182,18 +201,186 @@ def read_video(path):
             index += 1
 
 
+class _FFmpegWriter:
+    def __init__(self, path, fps, width, height, encoder):
+        from .gpu_monitor import find_ffmpeg
+
+        executable = find_ffmpeg()
+        if not executable:
+            raise RuntimeError("FFmpeg not found")
+        codec = "h264_nvenc" if encoder == "h264_nvenc" else "libx264"
+        command = [executable, "-hide_banner", "-loglevel", "error", "-y",
+                   "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}",
+                   "-r", str(fps), "-i", "-", "-an", "-c:v", codec]
+        if codec == "h264_nvenc":
+            command.extend(("-preset", "p4"))
+        else:
+            command.extend(("-preset", "medium", "-crf", "18"))
+        command.extend(("-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)))
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.encoder = encoder
+
+    def write(self, image):
+        if image is None or image.ndim != 3:
+            raise ValueError("图像必须是 BGR 三通道数组")
+        try:
+            self.process.stdin.write(image.tobytes())
+        except (BrokenPipeError, OSError) as exc:
+            detail = b""
+            if self.process.stderr:
+                try:
+                    detail = self.process.stderr.read()
+                except OSError:
+                    pass
+            raise RuntimeError(f"FFmpeg 编码失败：{detail.decode(errors='replace').strip()}") from exc
+
+    def release(self):
+        if self.process.poll() is not None:
+            return
+        try:
+            self.process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        return_code = self.process.wait(timeout=30)
+        if return_code:
+            detail = self.process.stderr.read().decode(errors="replace").strip() \
+                if self.process.stderr else ""
+            raise RuntimeError(f"FFmpeg 编码失败：{detail}")
+
+
+def _encoder_candidates(preference):
+    from .gpu_monitor import find_ffmpeg, nvenc_available
+
+    ffmpeg = find_ffmpeg()
+    if preference == "opencv":
+        return ("opencv",)
+    if preference == "h264_nvenc":
+        if not ffmpeg:
+            return ("opencv",)
+        if _probe_nvenc(ffmpeg):
+            return ("h264_nvenc", "libx264", "opencv")
+        return ("libx264", "opencv") if _probe_x264(ffmpeg) else ("opencv",)
+    if preference == "libx264":
+        return ("libx264", "opencv") if ffmpeg and _probe_x264(ffmpeg) else ("opencv",)
+    if ffmpeg and nvenc_available() and _probe_nvenc(ffmpeg):
+        return ("h264_nvenc", "libx264", "opencv")
+    if ffmpeg and _probe_x264(ffmpeg):
+        return ("libx264", "opencv")
+    return ("opencv",)
+
+
+def _probe_nvenc(ffmpeg):
+    """Check the runtime driver once so an advertised encoder can fail over."""
+    global _NVENC_RUNTIME
+    if _NVENC_RUNTIME is not None:
+        return _NVENC_RUNTIME
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "color=c=black:s=16x16:r=1", "-frames:v", "1",
+             "-c:v", "h264_nvenc", "-f", "null", "-"],
+            capture_output=True, timeout=8, check=False)
+        _NVENC_RUNTIME = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        _NVENC_RUNTIME = False
+    return _NVENC_RUNTIME
+
+
+def _probe_x264(ffmpeg):
+    global _X264_RUNTIME
+    if _X264_RUNTIME is not None:
+        return _X264_RUNTIME
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "color=c=black:s=16x16:r=1", "-frames:v", "1",
+             "-c:v", "libx264", "-f", "null", "-"],
+            capture_output=True, timeout=8, check=False)
+        _X264_RUNTIME = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        _X264_RUNTIME = False
+    return _X264_RUNTIME
+
+
 @contextmanager
-def _writer(path, fps, width, height, codec="mp4v"):
+def _writer(path, fps, width, height, codec="mp4v", *, encoder_preference="auto",
+            progress_callback=None, total_frames=None):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if min(width, height) < 2 or fps <= 0:
         raise RuntimeError("视频尺寸或帧率无效")
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec), fps, (width, height))
+    writer = None
+    encoder = None
+    for candidate in _encoder_candidates(encoder_preference):
+        try:
+            if candidate in ("h264_nvenc", "libx264"):
+                writer = _FFmpegWriter(path, fps, width, height, candidate)
+            else:
+                writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec), fps,
+                                         (width, height))
+                if not writer.isOpened():
+                    writer.release()
+                    writer = None
+                    continue
+            encoder = candidate
+            break
+        except (OSError, RuntimeError, ValueError):
+            if writer is not None:
+                try:
+                    writer.release()
+                except Exception:
+                    pass
+                writer = None
+    if writer is None:
+        raise RuntimeError(f"无法创建视频：{path}")
+    _VIDEO_ENCODERS[str(path.resolve())] = encoder
+    started = time.perf_counter()
+    count = 0
+    class WriterProxy:
+        def write(self, image):
+            nonlocal count, writer, encoder
+            try:
+                writer.write(image)
+            except (OSError, RuntimeError):
+                # FFmpeg can advertise an encoder while the Windows process
+                # cannot open this output location.  Restart with the OpenCV
+                # fallback and keep the current frame so the export remains
+                # usable.
+                if encoder == "opencv":
+                    raise
+                try:
+                    writer.release()
+                except Exception:
+                    pass
+                fallback = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec),
+                                           fps, (width, height))
+                if not fallback.isOpened():
+                    fallback.release()
+                    raise
+                writer, encoder = fallback, "opencv"
+                _VIDEO_ENCODERS[str(path.resolve())] = encoder
+                writer.write(image)
+            count += 1
+            if progress_callback is not None and total_frames:
+                from .models import ProgressUpdate
+                elapsed = max(time.perf_counter() - started, 1e-9)
+                rate = count / elapsed
+                done = min(100.0, 100.0 * count / total_frames)
+                eta = max(0.0, (total_frames - count) / rate) if rate else None
+                progress_callback(ProgressUpdate(done, "标注视频导出编码",
+                                                  f"已编码 {count} / {total_frames} 帧",
+                                                  count, total_frames, rate, eta))
+
+        def release(self):
+            writer.release()
+
     try:
-        if not writer.isOpened():
-            raise RuntimeError(f"无法创建视频：{path}，请检查 {codec} 编码支持")
-        yield writer
+        yield WriterProxy()
     finally:
         writer.release()
+        if not path.is_file():
+            raise RuntimeError(f"导出视频不存在：{path}")
     with _capture(path) as cap:
         if not cap.read()[0]:
             raise RuntimeError(f"导出视频不可读：{path}")
@@ -353,7 +540,8 @@ def _timecode(seconds):
 def write_annotated_video(input_path, output_path, sequence, strokes, *,
                           sequences=None, strokes_by_player=None, ball=None, use_pipeline=True,
                           court=None, locked_players=(), timeline=None, export_mode="compact",
-                          scenes=(), rallies=()) -> Path:
+                          scenes=(), rallies=(), encoder_preference="auto",
+                          progress_callback=None) -> Path:
     path = Path(output_path)
     if path.resolve() == Path(input_path).resolve():
         raise ValueError("标注视频不能覆盖输入视频")
@@ -389,7 +577,8 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
         events.update({j: "BOUNCE" for j in ball.bounces})
         events.update({j: f"HIT P{k}" for j, k in ball.contacts.items()})
     scale = min(w / 1050, h / 480)
-    with _writer(path, fps, w, h) as writer:
+    with _writer(path, fps, w, h, encoder_preference=encoder_preference,
+                 progress_callback=progress_callback, total_frames=output_count) as writer:
         count = 0
 
         def draw(item):
@@ -437,18 +626,38 @@ def write_annotated_video(input_path, output_path, sequence, strokes, *,
         run_pipeline(frames, draw, encode, use_pipeline)
         if count != output_count:
             raise RuntimeError("视频帧数与姿态序列不一致")
+    if progress_callback is not None and output_count:
+        from .models import ProgressUpdate
+        progress_callback(ProgressUpdate(100.0, "标注视频导出编码", "标注视频编码完成",
+                                         output_count, output_count, 0.0, 0.0))
     return path
 
 
+def _is_h264_mp4(source):
+    path = Path(source)
+    if path.suffix.lower() != ".mp4":
+        return False
+    try:
+        with _capture(path) as cap:
+            fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+        code = "".join(chr((fourcc >> (8 * i)) & 0xFF) for i in range(4)).lower()
+        return code in {"avc1", "h264", "x264", "encv"}
+    except Exception:
+        return False
+
+
 def make_web_preview(source, target):
-    """为不支持 MPEG-4 Part 2 的浏览器生成等比例 VP8 预览。"""
+    """Return H.264 MP4 directly, otherwise generate a lightweight VP8 preview."""
+    source = Path(source)
+    if _is_h264_mp4(source):
+        return source
     fps = video_fps(source)
     frames = read_video(source)
     _, _, first = next(frames)
     h, w = first.shape[:2]
     ratio = min(1, 800 / max(w, h))
     size = tuple(2 * int(x * ratio / 2) for x in (w, h))
-    with _writer(Path(target), fps, *size, "VP80") as writer:
+    with _writer(Path(target), fps, *size, "VP80", encoder_preference="opencv") as writer:
         writer.write(cv2.resize(first, size))
         for _, _, frame in frames:
             writer.write(cv2.resize(frame, size))

@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MTT V6 Studio · 乒乓球技战术视觉分析工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <!-- 顶部精工导航栏与灵动岛 -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10.5" cy="10.5" r="6.5"></circle>
+            <path d="M15.2 15.2L20.5 20.5"></path>
+            <circle cx="17.5" cy="6.5" r="2.2"></circle>
+          </svg>
+        </span>
+        <span class="brand-title">MTT Studio</span>
+        <span class="brand-tag mono">V6</span>
+      </div>
+    </div>
+
+    <!-- 顶部居中灵动岛（Dynamic Island）实时状态舱 -->
+    <div class="island-anchor">
+      <div id="dynamicIsland" class="dynamic-island" data-state="idle" data-expanded="false">
+        <div class="island-main" id="islandMain" role="button" tabindex="0" aria-label="展开或收起实时状态舱">
+          <span class="status-pulse" aria-hidden="true">
+            <span class="status-pulse-ring"></span>
+            <span class="status-pulse-dot"></span>
+          </span>
+
+          <span class="island-gpu-pill mono" id="islandGpuText">检测 GPU 遥测...</span>
+
+          <span class="island-divider" aria-hidden="true"></span>
+
+          <!-- 空闲态摘要 -->
+          <span class="island-idle-status" id="islandIdleStatus">就绪</span>
+
+          <!-- 运行态紧凑读数 -->
+          <span class="island-job-compact" id="islandJobCompact" hidden>
+            <span class="island-stage-short" id="islandStageShort">处理中</span>
+            <span class="island-percent-big mono" id="islandPercentBig">0.0%</span>
+          </span>
+
+          <span class="island-chevron" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 9l6 6 6-6"></path>
+            </svg>
+          </span>
+        </div>
+
+        <!-- 运行态 & 遥测详情展开区 -->
+        <div class="island-drawer" id="islandDrawer">
+          <!-- 任务 0% ~ 100% 实时进度条舱 -->
+          <div class="island-progress-panel" id="islandProgressPanel" hidden>
+            <div class="island-progress-head">
+              <div class="island-stage-group">
+                <span class="island-stage-name" id="islandStageName">正在初始化</span>
+                <span class="island-stage-msg mono" id="islandStageMsg">等待任务数据...</span>
+              </div>
+              <div class="island-eta-group">
+                <span class="island-eta-pill mono" id="islandEtaText">ETA --</span>
+                <button type="button" class="btn-ghost-danger btn-xs" id="islandCancelBtn">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="6" y="6" width="12" height="12" rx="2"></rect>
+                  </svg>
+                  <span>取消任务</span>
+                </button>
+              </div>
+            </div>
+            <div class="progress-track island-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="islandProgressBar">
+              <div class="progress-fill" id="islandProgressFill" style="width: 0%"></div>
+            </div>
+            <div class="island-progress-foot mono">
+              <span id="islandFrameCounter">0 / 0 帧</span>
+              <span id="islandFpsReadout">0.0 FPS</span>
+              <span id="islandElapsedReadout">已用 0.0s</span>
+            </div>
+          </div>
+
+          <!-- GPU 详细遥测行 -->
+          <div class="island-telemetry-grid mono" id="islandTelemetryGrid">
+            <div class="telemetry-cell">
+              <span class="telemetry-label">计算推荐</span>
+              <span class="telemetry-val" id="telRecommended">--</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-label">显存占用</span>
+              <span class="telemetry-val" id="telMemory">--</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-label">NVENC / DEC</span>
+              <span class="telemetry-val" id="telEncDec">--</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-label">功耗 / 温度</span>
+              <span class="telemetry-val" id="telPowerTemp">--</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 顶部分段控制器 -->
+    <nav class="topbar-right" aria-label="工作区切换">
+      <div class="segmented-pill" id="viewSwitcher" role="tablist">
+        <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-view="clip">
+          <span class="seg-num mono">01</span>
+          <span>节选与标定</span>
+        </button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-view="review">
+          <span class="seg-num mono">02</span>
+          <span>逐拍复盘</span>
+          <span class="seg-dot" id="reviewReadyDot" hidden></span>
+        </button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-view="tactics">
+          <span class="seg-num mono">03</span>
+          <span>技战术与诊断</span>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <!-- 顶部轻提示栈（Toast） -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- 主工作台容器 -->
+  <main class="workspace">
+
+    <!-- ================================================================ -->
+    <!-- 视图 01：节选与标定                                              -->
+    <!-- ================================================================ -->
+    <section id="view-clip" class="view active" aria-label="节选与标定">
+      <div class="clip-layout">
+        <!-- 左侧：视频载入 + 原片预览画布 + 双游标节选时间轴 + 回合扫描条带 -->
+        <div class="clip-stage">
+          <!-- 视频载入条 -->
+          <div class="source-bar">
+            <div class="source-bar-row">
+              <label class="upload-dropzone" id="uploadDropzone">
+                <input type="file" id="videoFileInput" accept="video/*,.mp4,.mov,.mkv,.avi" hidden />
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+                <span id="uploadDropLabel">拖入或选择本地视频 MP4</span>
+                <span class="upload-pct mono" id="uploadPctBadge" hidden>0%</span>
+              </label>
+
+              <div class="local-open-group">
+                <span class="input-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+                  </svg>
+                </span>
+                <input type="text" id="localPathInput" class="text-input mono" placeholder="输入本机视频绝对路径（零拷贝秒开，回车直开）" autocomplete="off" />
+                <button type="button" class="btn-secondary" id="openLocalBtn">本机直开</button>
+              </div>
+
+              <button type="button" class="btn-ghost-accent" id="runDemoBtn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                </svg>
+                <span>运行双人合成演示</span>
+              </button>
+            </div>
+
+            <!-- 参考对比选择行 -->
+            <div class="source-bar-sub">
+              <div class="inline-field">
+                <span class="field-k">对比基准</span>
+                <div class="mini-segmented" id="templateModeGroup">
+                  <button type="button" class="mini-seg active" data-val="auto">内置自动</button>
+                  <button type="button" class="mini-seg" data-val="forehand">正手模板</button>
+                  <button type="button" class="mini-seg" data-val="backhand">反手模板</button>
+                  <button type="button" class="mini-seg" data-val="reference">参考视频</button>
+                </div>
+              </div>
+
+              <div class="ref-video-bar" id="refVideoBar" hidden>
+                <label class="btn-secondary btn-xs">
+                  <input type="file" id="refVideoFileInput" accept="video/*,.mp4,.mov,.mkv,.avi" hidden />
+                  <span>上传参考视频</span>
+                </label>
+                <input type="text" id="refLocalPathInput" class="text-input text-input-sm mono" placeholder="或输入参考视频本机路径" />
+                <button type="button" class="btn-secondary btn-xs" id="openRefLocalBtn">直开</button>
+                <span class="ref-status mono" id="refVideoStatus">未载入参考视频</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 中央高清原片预览视口 + SVG 交互标定层 -->
+          <div class="viewport-shell">
+            <div class="viewport-stage" id="viewportStage">
+              <video id="sourceVideo" preload="metadata" playsinline></video>
+
+              <!-- 像素级对齐视频实际渲染框的 SVG 标定叠加层 -->
+              <svg id="calibrationSvg" class="calibration-svg" preserveAspectRatio="none"></svg>
+
+              <!-- 空状态提示 -->
+              <div class="viewport-empty" id="viewportEmpty">
+                <div class="empty-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+                    <path d="M10 9l5 3-5 3V9z"></path>
+                  </svg>
+                </div>
+                <p class="empty-title">载入训练或比赛原片，所见即所得节选与标定</p>
+                <p class="empty-desc">支持 HTTP Range 秒级拖拽、双游标精准卡点、画布直接点选锁人与框选球台</p>
+              </div>
+
+              <!-- 视口悬浮元信息徽章 -->
+              <div class="viewport-hud-top" id="viewportHudTop" hidden>
+                <span class="hud-pill" id="hudFilename">--</span>
+                <span class="hud-pill mono" id="hudResolution">--</span>
+                <span class="hud-pill mono" id="hudFps">--</span>
+                <span class="hud-pill mono" id="hudFrames">--</span>
+                <span class="hud-pill mono" id="hudDuration">--</span>
+              </div>
+
+              <!-- 视口模式操作提示浮条 -->
+              <div class="viewport-hud-hint" id="viewportModeHint" hidden></div>
+            </div>
+
+            <!-- 画布标定工具微条 -->
+            <div class="calibration-toolbar">
+              <div class="cal-tool-group">
+                <button type="button" class="btn-secondary btn-sm" id="detectPreviewBtn" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 7V5a2 2 0 0 1 2-2h2"></path>
+                    <path d="M17 3h2a2 2 0 0 1 2 2v2"></path>
+                    <path d="M21 17v2a2 2 0 0 1-2 2h-2"></path>
+                    <path d="M7 21H5a2 2 0 0 1-2-2v-2"></path>
+                    <circle cx="12" cy="12" r="3"></circle>
+                  </svg>
+                  <span>识别当前帧台网与球员</span>
+                </button>
+                <button type="button" class="btn-secondary btn-sm" id="apiCalibrateBtn" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 2v4"></path>
+                    <path d="M12 18v4"></path>
+                    <path d="M4.93 4.93l2.83 2.83"></path>
+                    <path d="M16.24 16.24l2.83 2.83"></path>
+                    <path d="M2 12h4"></path>
+                    <path d="M18 12h4"></path>
+                    <path d="M4.93 19.07l2.83-2.83"></path>
+                    <path d="M16.24 7.76l2.83-2.83"></path>
+                  </svg>
+                  <span>API 标定当前帧</span>
+                </button>
+              </div>
+
+              <div class="cal-tool-group">
+                <div class="mini-segmented" id="canvasToolMode">
+                  <button type="button" class="mini-seg active" data-tool="select">点选锁人</button>
+                  <button type="button" class="mini-seg" data-tool="roi">框选球台</button>
+                  <button type="button" class="mini-seg" data-tool="net">标定球网</button>
+                </div>
+                <button type="button" class="btn-ghost btn-sm" id="clearManualCalBtn" disabled>清除手动校正</button>
+              </div>
+
+              <div class="cal-status-strip">
+                <div class="player-lock-pills" id="playerLockPills"></div>
+                <span class="cal-meta mono" id="calibrationMetaText">尚未执行台网识别</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 剪辑台播放控制 + 双游标节选时间轴 + 回合扫描条带 -->
+          <div class="timeline-deck">
+            <!-- 播放控制行 -->
+            <div class="transport-bar">
+              <div class="transport-left">
+                <button type="button" class="icon-btn" id="btnStepBackSec" title="后退 1 秒" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="11 17 6 12 11 7"></polyline>
+                    <polyline points="18 17 13 12 18 7"></polyline>
+                  </svg>
+                  <span class="mono">-1s</span>
+                </button>
+                <button type="button" class="icon-btn" id="btnStepBackFrame" title="上一帧 (←)" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="6" y1="6" x2="6" y2="18"></line>
+                    <polygon points="18 6 10 12 18 18 18 6"></polygon>
+                  </svg>
+                  <span class="mono">-1F</span>
+                </button>
+                <button type="button" class="play-btn" id="btnPlayToggle" title="播放 / 暂停 (Space)" disabled>
+                  <svg id="iconPlay" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                  </svg>
+                  <svg id="iconPause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden>
+                    <rect x="6" y="4" width="4" height="16"></rect>
+                    <rect x="14" y="4" width="4" height="16"></rect>
+                  </svg>
+                </button>
+                <button type="button" class="icon-btn" id="btnStepFwdFrame" title="下一帧 (→)" disabled>
+                  <span class="mono">+1F</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="6 6 14 12 6 18 6 6"></polygon>
+                    <line x1="18" y1="6" x2="18" y2="18"></line>
+                  </svg>
+                </button>
+                <button type="button" class="icon-btn" id="btnStepFwdSec" title="前进 1 秒" disabled>
+                  <span class="mono">+1s</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="13 17 18 12 13 7"></polyline>
+                    <polyline points="6 17 11 12 6 7"></polyline>
+                  </svg>
+                </button>
+              </div>
+
+              <div class="transport-center">
+                <span class="timecode-main mono" id="currentTimecode">00:00.000</span>
+                <span class="timecode-sep">/</span>
+                <span class="timecode-total mono" id="totalTimecode">00:00.000</span>
+                <span class="frame-badge mono" id="currentFrameBadge">F 0</span>
+              </div>
+
+              <div class="transport-right">
+                <div class="mini-segmented mono" id="sourceRateGroup" aria-label="原片播放倍速">
+                  <button type="button" class="mini-seg" data-rate="0.25">0.25x</button>
+                  <button type="button" class="mini-seg" data-rate="0.5">0.5x</button>
+                  <button type="button" class="mini-seg active" data-rate="1">1.0x</button>
+                  <button type="button" class="mini-seg" data-rate="1.5">1.5x</button>
+                  <button type="button" class="mini-seg" data-rate="2">2.0x</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 可视化双游标节选导轨 -->
+            <div class="trim-track-wrap">
+              <div class="trim-ruler mono" id="trimRuler">
+                <span>00:00</span>
+                <span>25%</span>
+                <span>50%</span>
+                <span>75%</span>
+                <span>100%</span>
+              </div>
+              <div class="trim-track" id="trimTrack" aria-label="视频节选双游标时间轴">
+                <div class="trim-mask-left" id="trimMaskLeft"></div>
+                <div class="trim-mask-right" id="trimMaskRight"></div>
+                <div class="trim-selection" id="trimSelection"></div>
+
+                <!-- 左节选游标（起点 In） -->
+                <div class="trim-handle trim-handle-in" id="trimHandleIn" role="slider" tabindex="0" aria-label="起点游标">
+                  <span class="trim-handle-grip"></span>
+                  <span class="trim-handle-tag mono">IN</span>
+                </div>
+
+                <!-- 右节选游标（终点 Out） -->
+                <div class="trim-handle trim-handle-out" id="trimHandleOut" role="slider" tabindex="0" aria-label="终点游标">
+                  <span class="trim-handle-grip"></span>
+                  <span class="trim-handle-tag mono">OUT</span>
+                </div>
+
+                <!-- 当前播放头 -->
+                <div class="trim-playhead" id="trimPlayhead">
+                  <span class="trim-playhead-cap"></span>
+                </div>
+              </div>
+
+              <!-- 同轴回合与机位扫描条带 -->
+              <div class="scan-strip-wrap" id="scanStripWrap" hidden>
+                <div class="scan-strip" id="scanStrip" aria-label="回合与机位扫描条带"></div>
+              </div>
+            </div>
+
+            <!-- 快捷节选与扫描操作行 -->
+            <div class="trim-actions-bar">
+              <div class="trim-btn-group">
+                <button type="button" class="btn-secondary btn-sm" id="btnSetIn" title="快捷键 I" disabled>
+                  <span>[ 设为起点 (I)</span>
+                </button>
+                <button type="button" class="btn-secondary btn-sm" id="btnSetOut" title="快捷键 O" disabled>
+                  <span>设为终点 (O) ]</span>
+                </button>
+                <button type="button" class="btn-secondary btn-sm" id="btnPreviewRange" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                  </svg>
+                  <span id="btnPreviewRangeLabel">试播选区</span>
+                </button>
+                <button type="button" class="btn-ghost btn-sm" id="btnResetRange" disabled>重置全片</button>
+              </div>
+
+              <div class="trim-inputs-group">
+                <label class="tc-input-wrap">
+                  <span class="tc-label">起点</span>
+                  <input type="text" id="inputStartTc" class="tc-input mono" value="00:00.000" disabled />
+                </label>
+                <span class="tc-arrow" aria-hidden="true">-</span>
+                <label class="tc-input-wrap">
+                  <span class="tc-label">终点</span>
+                  <input type="text" id="inputEndTc" class="tc-input mono" value="00:00.000" disabled />
+                </label>
+                <span class="trim-span-pill mono" id="trimDurationBadge">选区 0.00s</span>
+              </div>
+
+              <button type="button" class="btn-ghost-accent btn-sm" id="btnQuickScan" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M2 12h4l3-7 4 14 3-7h6"></path>
+                </svg>
+                <span>快速扫描选区</span>
+              </button>
+            </div>
+
+            <!-- 扫描结果紧凑回合勾选表 -->
+            <div class="scan-results-drawer" id="scanResultsDrawer" hidden>
+              <div class="scan-summary-head">
+                <div class="scan-summary-metrics">
+                  <span class="summary-chip">
+                    <span class="dot dot-emerald"></span>
+                    <span>有效回合</span>
+                  </span>
+                  <span class="summary-chip">
+                    <span class="dot dot-amber"></span>
+                    <span>待确认</span>
+                  </span>
+                  <span class="summary-chip">
+                    <span class="dot dot-slate"></span>
+                    <span>空闲跳过</span>
+                  </span>
+                  <span class="scan-stat-text mono" id="scanStatSummary">--</span>
+                </div>
+                <div class="scan-summary-actions">
+                  <button type="button" class="btn-ghost btn-xs" id="btnJumpRecFrame">跳至推荐标定帧</button>
+                  <button type="button" class="btn-ghost btn-xs" id="btnSelectAllRallies">全选有效</button>
+                </div>
+              </div>
+              <div class="scan-warnings" id="scanWarnings" hidden></div>
+              <div class="rally-list" id="rallyList"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧：克制参数面板（1px 左分割线，去盒套盒） -->
+        <aside class="config-rail" aria-label="分析参数配置">
+          <div class="config-scroll">
+            <div class="config-section">
+              <div class="section-head">
+                <span class="section-title">计算与节选策略</span>
+                <span class="section-hint mono" id="gpuModeHint">--</span>
+              </div>
+
+              <div class="param-block">
+                <label class="param-label">计算加速模式</label>
+                <div class="seg-grid-4" id="computeModeGroup">
+                  <button type="button" class="seg-opt active" data-val="hybrid">混合独显</button>
+                  <button type="button" class="seg-opt" data-val="gpu">纯 GPU</button>
+                  <button type="button" class="seg-opt" data-val="cpu">CPU</button>
+                  <button type="button" class="seg-opt" data-val="api">API</button>
+                </div>
+              </div>
+
+              <div class="param-block">
+                <label class="param-label">训练与场景预设</label>
+                <div class="seg-grid-3" id="presetGroup">
+                  <button type="button" class="seg-opt active" data-val="doubles_training">双人对拉</button>
+                  <button type="button" class="seg-opt" data-val="match">实战比赛</button>
+                  <button type="button" class="seg-opt" data-val="solo_multiball">单人多球</button>
+                </div>
+              </div>
+
+              <div class="param-row-2">
+                <div class="param-block">
+                  <label class="param-label">跳过空闲模式</label>
+                  <select id="selectSkipMode" class="select-input">
+                    <option value="smart" selected>smart 智能跳过</option>
+                    <option value="fast">fast 快速跳过</option>
+                    <option value="off">off 关闭跳过</option>
+                  </select>
+                </div>
+                <div class="param-block">
+                  <label class="param-label">标注导出模式</label>
+                  <select id="selectExportMode" class="select-input">
+                    <option value="compact" selected>compact 紧凑导出</option>
+                    <option value="full">full 全片导出</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="param-row-2">
+                <div class="param-block">
+                  <label class="param-label">目标分析球员</label>
+                  <select id="selectTargetPlayers" class="select-input">
+                    <option value="all" selected>全部球员 (all)</option>
+                    <option value="1">仅 1 号球员</option>
+                    <option value="2">仅 2 号球员</option>
+                  </select>
+                </div>
+                <div class="param-block">
+                  <label class="param-label">最大人数上限</label>
+                  <input type="number" id="inputMaxPlayers" class="num-input mono" min="1" max="4" value="2" />
+                </div>
+              </div>
+
+              <div class="toggle-list">
+                <label class="toggle-row">
+                  <span class="toggle-text">
+                    <span>仅分析主机位</span>
+                    <small>忽略特写、回放与切换视角</small>
+                  </span>
+                  <input type="checkbox" id="chkPrimaryOnly" class="switch-input" />
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-text">
+                    <span>自动检测机位切点</span>
+                    <small>按机位分段分别标定与追踪</small>
+                  </span>
+                  <input type="checkbox" id="chkDetectCuts" class="switch-input" checked />
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-text">
+                    <span>乒乓球轨迹追踪</span>
+                    <small>启用球路触拍校核与过网分析</small>
+                  </span>
+                  <input type="checkbox" id="chkTrackBall" class="switch-input" checked />
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-text">
+                    <span>跨回合衣着重识别 (ReID)</span>
+                    <small>在换位或遮挡后保持球员编号稳定</small>
+                  </span>
+                  <input type="checkbox" id="chkEnableReid" class="switch-input" checked />
+                </label>
+              </div>
+            </div>
+
+            <!-- 折叠抽屉 1：高级性能与识别精度 -->
+            <details class="config-drawer">
+              <summary class="drawer-summary">
+                <span>高级性能与识别精度</span>
+                <svg class="drawer-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M6 9l6 6 6-6"></path>
+                </svg>
+              </summary>
+              <div class="drawer-body">
+                <div class="param-row-2">
+                  <div class="param-block">
+                    <label class="param-label">推理 Batch Size</label>
+                    <input type="number" id="inputBatchSize" class="num-input mono" min="1" max="64" value="16" />
+                  </div>
+                  <div class="param-block">
+                    <label class="param-label">视频编码器</label>
+                    <select id="selectEncoder" class="select-input mono">
+                      <option value="auto" selected>auto (优先 NVENC)</option>
+                      <option value="h264_nvenc">h264_nvenc</option>
+                      <option value="libx264">libx264</option>
+                      <option value="opencv">opencv</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="param-row-2">
+                  <div class="param-block">
+                    <label class="param-label">姿态分辨率 imgsz</label>
+                    <input type="number" id="inputPoseImgsz" class="num-input mono" min="320" max="1920" step="32" value="960" />
+                  </div>
+                  <div class="param-block">
+                    <label class="param-label">姿态置信度 conf</label>
+                    <input type="number" id="inputPoseConf" class="num-input mono" min="0.05" max="0.95" step="0.05" value="0.35" />
+                  </div>
+                </div>
+
+                <div class="param-row-2">
+                  <div class="param-block">
+                    <label class="param-label">球检测分辨率 imgsz</label>
+                    <input type="number" id="inputBallImgsz" class="num-input mono" min="320" max="2560" step="32" value="1280" />
+                  </div>
+                  <div class="param-block">
+                    <label class="param-label">球检测置信度 conf</label>
+                    <input type="number" id="inputBallConf" class="num-input mono" min="0.05" max="0.95" step="0.05" value="0.15" />
+                  </div>
+                </div>
+
+                <div class="toggle-list">
+                  <label class="toggle-row">
+                    <span class="toggle-text"><span>FP16 半精度推理</span></span>
+                    <input type="checkbox" id="chkUseFp16" class="switch-input" checked />
+                  </label>
+                  <label class="toggle-row">
+                    <span class="toggle-text"><span>多线程解码流水线</span></span>
+                    <input type="checkbox" id="chkUsePipeline" class="switch-input" checked />
+                  </label>
+                  <label class="toggle-row">
+                    <span class="toggle-text">
+                      <span>33 点姿态精修 (refine_pose)</span>
+                      <small>提升手腕/手指精度，耗时略增</small>
+                    </span>
+                    <input type="checkbox" id="chkRefinePose" class="switch-input" />
+                  </label>
+                  <label class="toggle-row">
+                    <span class="toggle-text"><span>关键点时序平滑</span></span>
+                    <input type="checkbox" id="chkSmoothLandmarks" class="switch-input" checked />
+                  </label>
+                  <label class="toggle-row">
+                    <span class="toggle-text"><span>球路 ROI 局部放大找回</span></span>
+                    <input type="checkbox" id="chkBallRoiZoom" class="switch-input" checked />
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <!-- 折叠抽屉 2：API 智能增强 -->
+            <details class="config-drawer" id="apiDrawer">
+              <summary class="drawer-summary">
+                <span>API 智能增强</span>
+                <svg class="drawer-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M6 9l6 6 6-6"></path>
+                </svg>
+              </summary>
+              <div class="drawer-body">
+                <div class="param-block">
+                  <label class="param-label">模型提供商预设</label>
+                  <div class="seg-grid-2" id="apiProviderGroup">
+                    <button type="button" class="seg-opt active" data-val="openai">OpenAI 通用</button>
+                    <button type="button" class="seg-opt" data-val="sub2api">Sub2API (GPT)</button>
+                    <button type="button" class="seg-opt" data-val="deepseek">DeepSeek</button>
+                    <button type="button" class="seg-opt" data-val="custom">自定义</button>
+                  </div>
+                </div>
+
+                <div class="param-block">
+                  <label class="param-label">API Base URL</label>
+                  <input type="text" id="inputApiBaseUrl" class="text-input text-input-sm mono" value="https://api.openai.com/v1" placeholder="https://api.openai.com/v1" autocomplete="off" />
+                </div>
+
+                <div class="param-row-2">
+                  <div class="param-block">
+                    <label class="param-label">环境变量名</label>
+                    <input type="text" id="inputApiKeyEnv" class="text-input text-input-sm mono" value="OPENAI_API_KEY" />
+                  </div>
+                  <div class="param-block">
+                    <label class="param-label">API Model（可手填）</label>
+                    <input type="text" id="inputApiModel" class="text-input text-input-sm mono" value="gpt-4o-mini" />
+                  </div>
+                </div>
+
+                <div class="param-block">
+                  <label class="param-label">临时 API Key（仅内存发送，不落盘）</label>
+                  <input type="password" id="inputApiKey" class="text-input text-input-sm mono" placeholder="留空则自动读取本机环境变量" autocomplete="off" />
+                </div>
+
+                <!-- 连接探测与模型拉取行 -->
+                <div class="api-probe-actions">
+                  <button type="button" class="btn-secondary btn-sm" id="btnApiProbe">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+                      <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+                      <line x1="12" y1="20" x2="12.01" y2="20"></line>
+                    </svg>
+                    <span>测试连接并获取模型</span>
+                  </button>
+                  <button type="button" class="btn-ghost btn-sm" id="btnApiVerifyVision" title="发送轻量测试图验证模型真实多模态能力">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                      <circle cx="12" cy="12" r="3"></circle>
+                    </svg>
+                    <span>实测传图能力</span>
+                  </button>
+                </div>
+
+                <!-- 探测状态微胶囊 -->
+                <div class="api-probe-status mono" id="apiProbeStatus" data-state="idle" hidden>
+                  <span class="dot" id="apiProbeDot"></span>
+                  <span id="apiProbeText">待探测</span>
+                  <span class="api-local-chip" id="apiLocalConfigChip" hidden>已识别本机配置</span>
+                </div>
+
+                <!-- 可用 AI 模型下拉列表 -->
+                <div class="param-block" id="apiModelsRow" hidden>
+                  <label class="param-label">可用 AI 模型列表</label>
+                  <select id="selectApiModels" class="select-input select-sm mono"></select>
+                </div>
+
+                <!-- 多模态就绪徽章 / 纯文本锁定醒目提醒 -->
+                <div class="api-vision-banner" id="apiVisionBanner" data-mode="vision">
+                  <span class="vision-banner-icon" id="apiVisionIcon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="20 6 9 17 4 12"></polyline>
+                    </svg>
+                  </span>
+                  <div class="vision-banner-body">
+                    <div class="vision-banner-title" id="apiVisionTitle">多模态视觉已就绪 · 已解锁看图标定与视觉动作精判</div>
+                    <div class="vision-banner-desc" id="apiVisionDesc" hidden></div>
+                    <div class="vision-feature-pills" id="apiVisionFeatures" hidden></div>
+                  </div>
+                </div>
+
+                <div class="toggle-list">
+                  <label class="toggle-row" id="rowApiCal">
+                    <span class="toggle-text">
+                      <span>API 视觉标定台网与球员</span>
+                      <small id="apiCalHint">看图识别球桌透视轮廓与球员位置</small>
+                    </span>
+                    <input type="checkbox" id="chkApiCal" class="switch-input" />
+                  </label>
+                  <label class="toggle-row">
+                    <span class="toggle-text">
+                      <span>API 细类技术精判</span>
+                      <small id="apiRefinerHint">多模态三联图视觉精判 + 15 类数值复核</small>
+                    </span>
+                    <input type="checkbox" id="chkApiRefiner" class="switch-input" />
+                  </label>
+                  <label class="toggle-row">
+                    <span class="toggle-text">
+                      <span>AI 教练深度技战术点评</span>
+                      <small>基于全量生物力学与球路统计生成训练处方</small>
+                    </span>
+                    <input type="checkbox" id="chkApiCoach" class="switch-input" />
+                  </label>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- 吸底主操作舱 + 内联进度条 -->
+          <div class="config-footer">
+            <div class="inline-job-progress" id="inlineJobProgress" hidden>
+              <div class="inline-job-head">
+                <span class="inline-job-stage" id="inlineJobStage">分析中</span>
+                <span class="inline-job-pct mono" id="inlineJobPct">0.0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="inlineJobFill" style="width: 0%"></div>
+              </div>
+              <div class="inline-job-foot mono">
+                <span id="inlineJobMsg">准备启动任务...</span>
+                <button type="button" class="link-danger" id="inlineCancelBtn">取消</button>
+              </div>
+            </div>
+
+            <button type="button" class="btn-primary-hero" id="btnStartAnalyze" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="6 4 20 12 6 20 6 4"></polygon>
+              </svg>
+              <span id="btnStartAnalyzeText">开始生成分析</span>
+            </button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- 视图 02：逐拍复盘                                                -->
+    <!-- ================================================================ -->
+    <section id="view-review" class="view" aria-label="逐拍复盘">
+      <div class="empty-view-placeholder" id="reviewEmptyState">
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
+            <polyline points="12 7 12 12 15.5 14"></polyline>
+          </svg>
+        </div>
+        <p class="empty-title">暂无分析报告</p>
+        <p class="empty-desc">请在「01 节选与标定」载入视频并点击「开始生成分析」，或直接运行双人合成演示</p>
+        <div class="empty-actions">
+          <button type="button" class="btn-secondary" data-goto="clip">返回节选与标定</button>
+          <button type="button" class="btn-ghost-accent" id="reviewRunDemoBtn">运行双人合成演示</button>
+        </div>
+      </div>
+
+      <div class="review-workspace" id="reviewWorkspace" hidden>
+        <!-- 顶部概览微胶囊条 -->
+        <div class="review-topbar">
+          <div class="review-topbar-left">
+            <div class="mini-segmented" id="reviewPlayerTabs"></div>
+            <div class="review-filters">
+              <select id="filterScene" class="select-input select-sm">
+                <option value="all">全部机位</option>
+              </select>
+              <select id="filterRally" class="select-input select-sm">
+                <option value="all">全部回合</option>
+              </select>
+              <select id="filterTech" class="select-input select-sm">
+                <option value="all">全部技术细类</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="review-overview-strip" id="reviewOverviewStrip"></div>
+        </div>
+
+        <!-- 主双栏：左 60% 标注视频复盘台，右 40% 纵向时间轴导轨 -->
+        <div class="review-split">
+          <div class="review-video-col">
+            <div class="review-player-frame">
+              <video id="reviewVideo" preload="metadata" playsinline controls></video>
+              <div class="review-loop-indicator mono" id="reviewLoopIndicator" hidden>
+                <span class="dot dot-cyan"></span>
+                <span id="reviewLoopRangeText">单拍循环</span>
+              </div>
+            </div>
+
+            <div class="review-transport">
+              <div class="transport-left">
+                <button type="button" class="icon-btn" id="revStepBackFrame" title="上一帧">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="6" y1="6" x2="6" y2="18"></line>
+                    <polygon points="18 6 10 12 18 18 18 6"></polygon>
+                  </svg>
+                  <span class="mono">-1F</span>
+                </button>
+                <button type="button" class="play-btn play-btn-sm" id="revPlayToggle" title="播放 / 暂停">
+                  <svg id="revIconPlay" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                  </svg>
+                  <svg id="revIconPause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden>
+                    <rect x="6" y="4" width="4" height="16"></rect>
+                    <rect x="14" y="4" width="4" height="16"></rect>
+                  </svg>
+                </button>
+                <button type="button" class="icon-btn" id="revStepFwdFrame" title="下一帧">
+                  <span class="mono">+1F</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="6 6 14 12 6 18 6 6"></polygon>
+                    <line x1="18" y1="6" x2="18" y2="18"></line>
+                  </svg>
+                </button>
+                <span class="review-tc mono" id="reviewTimecode">00:00.000</span>
+              </div>
+
+              <div class="transport-right">
+                <div class="mini-segmented mono" id="reviewRateGroup">
+                  <button type="button" class="mini-seg" data-rate="0.25">0.25x</button>
+                  <button type="button" class="mini-seg" data-rate="0.5">0.5x</button>
+                  <button type="button" class="mini-seg active" data-rate="1">1.0x</button>
+                </div>
+
+                <label class="loop-toggle-pill">
+                  <input type="checkbox" id="chkStrokeLoop" class="switch-input switch-sm" />
+                  <span>单拍循环慢放</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- AI 教练焦点点评区 -->
+            <div class="coach-focus-card" id="coachFocusCard" hidden>
+              <div class="coach-focus-head">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                </svg>
+                <span id="coachFocusTitle">教练深度点评</span>
+              </div>
+              <div class="coach-focus-body" id="coachFocusBody"></div>
+            </div>
+          </div>
+
+          <!-- 右侧：纵向时间轴导轨（Timeline Rail） -->
+          <div class="review-rail-col">
+            <div class="rail-header">
+              <span class="rail-title">逐拍动作时间轴</span>
+              <span class="rail-count mono" id="strokeRailCount">0 拍</span>
+            </div>
+            <div class="timeline-rail" id="strokeTimelineRail"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- 视图 03：技战术与诊断                                            -->
+    <!-- ================================================================ -->
+    <section id="view-tactics" class="view" aria-label="技战术与诊断">
+      <div class="empty-view-placeholder" id="tacticsEmptyState">
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="20" x2="18" y2="10"></line>
+            <line x1="12" y1="20" x2="12" y2="4"></line>
+            <line x1="6" y1="20" x2="6" y2="14"></line>
+          </svg>
+        </div>
+        <p class="empty-title">暂无技战术统计数据</p>
+        <p class="empty-desc">完成分析后，此处将自动渲染 15 类技术分布、逐拍生物力学趋势、球路过网轨迹与硬件性能诊断</p>
+        <div class="empty-actions">
+          <button type="button" class="btn-secondary" data-goto="clip">前往节选与标定</button>
+        </div>
+      </div>
+
+      <div class="tactics-workspace" id="tacticsWorkspace" hidden>
+        <!-- 顶部工具行：球员切换 + 产物下载组 -->
+        <div class="tactics-topbar">
+          <div class="mini-segmented" id="tacticsPlayerTabs"></div>
+          <div class="artifact-downloads" id="artifactDownloads"></div>
+        </div>
+
+        <!-- 2x2 原生 SVG 诊断仪表网格 -->
+        <div class="tactics-grid">
+          <!-- 面板 1：15 类技术细类分布横向胶囊图 -->
+          <div class="diag-panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">技术细类分布</h2>
+                <p class="panel-sub">15 类细粒度技术归类与平均置信度</p>
+              </div>
+              <span class="panel-badge mono" id="techTotalBadge">0 拍</span>
+            </div>
+            <div class="svg-chart-host" id="svgTechChart"></div>
+            <div class="compact-table-wrap" id="techTableWrap"></div>
+          </div>
+
+          <!-- 面板 2：逐拍核心指标趋势折线/柱状 SVG 图 -->
+          <div class="diag-panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">逐拍生物力学趋势</h2>
+                <p class="panel-sub">悬停查看精确数值，点击节点跳回对应拍复盘</p>
+              </div>
+              <div class="panel-controls">
+                <select id="trendMetricSelect" class="select-input select-sm">
+                  <option value="wrist_peak_speed">腕速峰值</option>
+                  <option value="elbow_angle_impact">击球肘角°</option>
+                  <option value="knee_angle_impact">击球膝角°</option>
+                  <option value="shoulder_hip_twist">肩髋夹角峰值°</option>
+                  <option value="backswing_to_impact_seconds">引拍时长 s</option>
+                  <option value="trunk_lean">躯干前倾角°</option>
+                </select>
+                <div class="mini-segmented" id="trendChartMode">
+                  <button type="button" class="mini-seg active" data-mode="line">折线</button>
+                  <button type="button" class="mini-seg" data-mode="bar">柱状</button>
+                </div>
+              </div>
+            </div>
+            <div class="svg-chart-host svg-chart-interactive" id="svgTrendChart"></div>
+            <div class="svg-tooltip mono" id="trendTooltip" hidden></div>
+          </div>
+
+          <!-- 面板 3：球路过网散点/轨迹 SVG 图 + 四重过滤诊断 -->
+          <div class="diag-panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">球路过网与四重过滤诊断</h2>
+                <p class="panel-sub" id="ballSpinSummary">球轨迹采样、反弹点与防误检过滤统计</p>
+              </div>
+              <span class="panel-badge mono" id="ballRateBadge">--</span>
+            </div>
+            <div class="svg-chart-host" id="svgBallChart"></div>
+            <div class="diag-kpi-grid mono" id="ballDiagKpis"></div>
+          </div>
+
+          <!-- 面板 4：系统性能与阶段耗时 -->
+          <div class="diag-panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">系统性能与阶段耗时</h2>
+                <p class="panel-sub">实际硬件后端、编码器与各管线阶段耗时占比</p>
+              </div>
+              <span class="panel-badge mono" id="perfTotalBadge">--</span>
+            </div>
+            <div class="perf-spec-grid mono" id="perfSpecGrid"></div>
+            <div class="svg-chart-host" id="svgTimingChart"></div>
+          </div>
+        </div>
+
+        <!-- 底部全量逐拍指标数据表 -->
+        <div class="metrics-table-section">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">完整逐拍指标明细表</h2>
+              <p class="panel-sub">所有角度为二维投影度数，速度与位移按画面比例归一化；点击行可立即跳转复盘该拍</p>
+            </div>
+            <span class="panel-badge mono" id="metricRowCountBadge">0 行</span>
+          </div>
+          <div class="data-table-scroll">
+            <table class="data-table" id="fullMetricsTable">
+              <thead id="fullMetricsHead"></thead>
+              <tbody id="fullMetricsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+</body>
+</html>

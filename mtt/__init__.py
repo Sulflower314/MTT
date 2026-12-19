@@ -1,11 +1,11 @@
 """MTT 乒乓球动作分析程序。"""
 
 from .models import (
-    ApiCalibrationResult, ApiProviderConfig, TECHNIQUES, api_key_scope,
+    ApiCalibrationResult, ApiProviderConfig, TECHNIQUES, api_key_scope, infer_model_vision,
     AnalysisReport,
     ClipConfig, FrameSpan, PreviewAnchor, RallySegment, SceneSegment, TimelineMap,
     VideoInfo, VideoScanResult,
-    BallDiagnostics, CourtGeometry, PlayerClothingProfile,
+    BallDiagnostics, CourtGeometry, PlayerClothingProfile, ProgressUpdate, default_compute_mode,
     BallPoint, BallTrack, ComputeConfig, PlayerReport,
     ComparisonResult,
     Landmark,
@@ -19,22 +19,22 @@ from .ball import BallDetector, register_ball_detector
 from .pipeline import analyze_video, demo, run_demo
 from .pose import PoseBackend, register_pose_backend
 from .court import detect_court
-from .api_calibration import calibrate_scene
+from .api_calibration import calibrate_scene, probe_api_provider
 from .taxonomy import classify_strokes
 from .tracker import preview_players
 from .rally import format_timecode, parse_timecode, scan_video_segments
 from .video import probe_video, read_frame_at, read_video_range, read_video_spans, sample_video
 
 __all__ = [
-    "ApiCalibrationResult", "ApiProviderConfig", "TECHNIQUES", "api_key_scope",
-    "calibrate_scene", "classify_strokes",
+    "ApiCalibrationResult", "ApiProviderConfig", "TECHNIQUES", "api_key_scope", "infer_model_vision",
+    "calibrate_scene", "probe_api_provider", "classify_strokes",
     "analyze_video", "demo", "run_demo", "PoseBackend", "register_pose_backend",
     "AnalysisReport", "BallDetector", "register_ball_detector",
     "ClipConfig", "FrameSpan", "TimelineMap", "SceneSegment", "RallySegment",
     "VideoInfo", "VideoScanResult", "PreviewAnchor",
     "probe_video", "read_frame_at", "read_video_range", "read_video_spans", "sample_video",
     "parse_timecode", "format_timecode", "scan_video_segments",
-    "BallDiagnostics", "CourtGeometry", "PlayerClothingProfile", "detect_court", "preview_players",
+    "BallDiagnostics", "CourtGeometry", "PlayerClothingProfile", "ProgressUpdate", "default_compute_mode", "detect_court", "preview_players",
     "BallPoint", "BallTrack", "ComputeConfig", "PlayerReport",
     "ComparisonResult",
     "Landmark",
@@ -44,4 +44,4 @@ __all__ = [
     "StrokeMetrics",
 ]
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

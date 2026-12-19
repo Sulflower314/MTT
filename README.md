@@ -1,19 +1,25 @@
-# MTT V5 乒乓球动作分析
+# MTT V6 乒乓球动作分析与原生 Web 工作台
 
-MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛选球员，再用台网和人体动作约束球路。程序按持拍手分拍，结合球路校核击球时刻，输出逐拍指标、DTW 动作对比和中文建议。默认使用本地 CPU、已有姿态模型和无需权重的球检测器。建议固定侧面机位，让球台两端、网顶、全身和持拍手都清晰入镜。训练视频与参考视频尽量采用相同取景。
+MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛选球员，再用台网和人体动作约束球路。程序按持拍手分拍，结合球路校核击球时刻，输出 15 类技术细类、逐拍指标、DTW 动作对比和中文建议。V6 新增**原生 Starlette Web Studio 单页工作台**、**`0% ~ 100%` 实时阶段百分比进度条**、**RTX 5070 Ti `CAP_FFMPEG` + `h264_nvenc` 硬编直出 H.264**、**`Sub2API` 无硬编码预设**以及 **API 一键测活、自动拉取模型列表与纯文本能力锁定提醒**。默认兼容本地 CPU、CUDA GPU 与混合模式。建议固定侧面机位，让球台两端、网顶、全身和持拍手都清晰入镜。
 
-## 先看双人演示
+## 快速体验：V6 原生 Web 工作台与双人演示
 
 在项目根目录用 PowerShell 运行，现有环境为 Windows、Python 3.13、`.venv` 和 `requirements.lock.txt` 中的依赖。
 
 ```powershell
-.venv\Scripts\python -m mtt demo --out out_demo_v5
+# 启动 V6 原生 Web Studio 工作台（推荐，默认 http://127.0.0.1:8765）
+.venv\Scripts\python -m mtt web --open-browser
+
+# 运行命令行离线双人演示（加 --progress 在终端实时显示 0%~100% 进度）
+.venv\Scripts\python -m mtt demo --out out_demo_v6 --progress
+
+# 启动经典 Streamlit 界面（默认 http://127.0.0.1:8501）
 .venv\Scripts\python -m streamlit run app.py
 ```
 
-打开 `out_demo_v5/report.html` 查看结果。演示生成 30 FPS、90 帧的双人对练 MP4，使用已知合成姿态，逐帧打乱输入次序后关联身份。球心由解码后的视频检测。1 号球员有正手、反手、正手三拍，2 号球员有反手、正手两拍。预期过网 6 次、弹台 6 次，触拍帧为 15、30、45、60、75。简笔人用于验证流程，真人检测准确率需用实拍视频另行评估。
-
-网页默认只监听本机，地址通常为 `http://127.0.0.1:8501`。在侧栏选择计算模式、目标球员、球追踪、外观防串号和对比方式。分析后用“查看球员”和“逐拍复盘”切换结果，展开“球轨迹与过网高度”查看观测。演示始终离线，沿用选人和追踪开关。网页把原片、预览和结果保存到 `out/streamlit/<随机目录>/`。浏览器无法播放 WebM 时可下载 MP4。按 Ctrl+C 停止服务。
+- **原生 Web Studio（`python -m mtt web`）**：支持拖拽上传与本机路径零拷贝直开、HTTP `Range` (`206 Partial Content`) 原片流式秒开、双游标节选时间轴、画布 SVG 球台/球网/锁人交互标定、顶部灵动岛 RTX 5070 Ti 实时遥测与 `0% ~ 100%` 实时进度条、单拍慢放循环复盘及原生 SVG 技战术诊断看板。
+- **离线双人演示**：打开 `out_demo_v6/report.html` 或在 Web Studio 点击「双人合成演示」即可体验。演示生成 30 FPS、90 帧的双人对练 MP4，使用已知合成姿态，逐帧打乱输入次序后关联身份。球心由解码后的视频检测。1 号球员有正手、反手、正手三拍，2 号球员有反手、正手两拍。预期过网 6 次、弹台 6 次，触拍帧为 15、30、45、60、75。简笔人用于验证流程，真人检测准确率需用实拍视频另行评估。
+- **经典 Streamlit 界面**：默认监听本机 `http://127.0.0.1:8501`，同样已接入 `0% ~ 100%` 进度回调、H.264 标注视频直播、`Sub2API (GPT)` 预设、一键测试连接拉取模型列表及纯文本无多模态锁定提醒。网页把原片、预览和结果保存到 `out/streamlit/<随机目录>/`。按 Ctrl+C 停止服务。
 
 ## 选段、预览与复盘
 
@@ -57,14 +63,14 @@ MTT 先采样识别球台和球网，结合站位、衣着与挥拍活跃度筛�
 - 默认 `--template auto` 按类别匹配正反手模板。也可指定 `forehand`、`backhand`。使用 `--ref` 时优先取参考视频同编号球员，否则取首位球员，逐拍匹配首个同类动作。两种对比方式互斥。无匹配时保留指标。
 - 默认 `--track-ball`。侧视标定参数使用原视频像素，原点为左上角，x 向右、y 向下。依次指定网柱横坐标、网顶纵坐标、台面纵坐标及球台全长像素数。未提供的值用多帧中值背景、台面轮廓与白线估计，失败时使用低置信度默认布局。手动标定优先。用参考视频时请确保标定也适用。
 
-## RTX 5070 Ti Laptop GPU 高吞吐分析
+## RTX 5070 Ti Laptop GPU 高吞吐分析与 `h264_nvenc` 硬编直出
 
-本机使用 CUDA 版 PyTorch、torchvision 和 Ultralytics。先运行上面的演示生成输入，再在项目根目录执行以下命令。换成实拍素材时只需替换输入路径。混合模式加 `--no-api-coach` 可以全程离线运行。
+本机使用 CUDA 版 PyTorch、torchvision 和 Ultralytics，配合 `cv2.CAP_FFMPEG` 解码与 FFmpeg `h264_nvenc` 硬件编码器直出带 `+faststart` 的 H.264 `annotated.mp4`（无 NVENC 时自动回退 `libx264` 或 OpenCV 编码器，浏览器无需二次转码 WebM 即可原生流式拖拽播放）。加上 `--progress` 可在终端 `stderr` 实时查看 `0% ~ 100%` 阶段百分比、帧速与 ETA。
 
 ```powershell
-.venv\Scripts\python -m mtt analyze out_demo_v5\demo.mp4 --compute-mode hybrid --batch-size 16 --fp16 --pipeline --no-api-coach --out out/gpu16
-.venv\Scripts\python -m mtt analyze out_demo_v5\demo.mp4 --compute-mode gpu --batch-size 1 --fp16 --no-pipeline --out out/serial
-.venv\Scripts\python -m mtt analyze out_demo_v5\demo.mp4 --compute-mode cpu --out out/cpu
+.venv\Scripts\python -m mtt analyze out_demo_v6\demo.mp4 --compute-mode hybrid --batch-size 16 --fp16 --pipeline --progress --no-api-coach --out out/gpu16
+.venv\Scripts\python -m mtt analyze out_demo_v6\demo.mp4 --compute-mode gpu --batch-size 1 --fp16 --no-pipeline --out out/serial
+.venv\Scripts\python -m mtt analyze out_demo_v6\demo.mp4 --compute-mode cpu --out out/cpu
 ```
 
 - GPU 和混合模式优先使用 `models/yolo11l-pose.pt`，缺失或无法加载时尝试 `models/yolo11m-pose.pt`。可用 `--gpu-weights` 覆盖。核对报告中的显卡、实际后端和回退原因。要严格验证 GPU 姿态推理可选 `gpu`。
@@ -103,19 +109,26 @@ YOLO 优先使用单类乒乓球检测模型，通用 COCO 的 sports ball 对�
 
 本地姿态模型路径为 `models/pose_landmarker_full.task`。GPU 对应包和权重为可选项。无权重的帧差球检测在 CPU 运行。可用 `--pose-device cpu` 明确指定姿态设备，Python 接口还支持更换 GPU 后端与球检测器。实际设备、回退原因和每名球员的点评来源保存在报告中。
 
-## API 智能增强
+## API 智能增强、自动测活与纯文本能力提醒
 
 命令行默认关闭关键帧标定和技术精判。教练点评沿用旧行为，在 `api` 和 `hybrid` 模式下默认开启。三个开关可分别关闭。若只需本地分析，在上述模式下同时传入 `--no-api-calibrate --no-api-strokes --no-api-coach`。
 
 | 提供商 | Base URL | 默认模型 | 密钥环境变量 | 默认输入 |
 | --- | --- | --- | --- | --- |
 | `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` | `OPENAI_API_KEY` | 图片和文本 |
+| `sub2api` | 默认留空（零硬编码；按优先级读取显式输入 → `SUB2API_BASE_URL` → 本机 `~/.codex/config.toml` `[model_providers.custom].base_url`，无路径时自动补 `/v1`） | `gpt-6.2-sol` | `SUB2API_API_KEY`（未设时可回退本机 Codex 配置中的 Bearer Token） | 按模型判断 |
 | `deepseek` | `https://api.deepseek.com/v1` | `deepseek-chat` | `DEEPSEEK_API_KEY` | 仅文本 |
 | `custom` | 用 `--api-base-url` 填写 | 用 `--api-model` 填写 | `MTT_API_KEY` 或 `--api-key-env` 指定 | 按模型判断 |
 
-先在启动程序的环境中配置表中的变量，或在网页侧栏选择提供商后使用临时密码框。命令行只传环境变量名。自定义服务须兼容 OpenAI Chat Completions，填写可信 HTTPS 根地址，程序会追加 `/chat/completions`。切换服务时请核对目标地址和密钥所属的服务。
+- **Sub2API 零硬编码与隐私保护**。仓库代码与配置绝不内置任何私有中转域名。选择 `sub2api` 时仅在请求当刻于内存中解析环境变量或本机 `~/.codex/config.toml`（含可选 `http_headers`），任何探测响应、异常信息、日志及导出报告 `metadata` 均严格脱敏，绝不回显真实 URL 或 Token。
+- **一键测活与拉取模型列表**。Web Studio（`POST /api/system/api-probe`）与 Streamlit（「测试连接并获取模型列表」）均支持调用 `probe_api_provider(provider, verify_vision=...)` 自动请求 `/v1/models`（服务端不支持 `/models` 时自动回退轻量 `ping` 对话），展示连接延迟、拉取并同步可用模型下拉列表，还支持发送 64×64 轻量测试图实测模型真实传图能力。
+- **纯文本无多模态醒目提醒与安全锁定**。当选择 `deepseek`、`deepseek-chat`、`deepseek-reasoner`、`gpt-3.5*`、`o1-mini*`、`codex-auto-review*` 等纯文本模型或传图实测被拒时，界面立即醒目提示无法解锁「API 关键帧台桌与球员看图标定」与「多拍画面三联图视觉技术精判」，并自动禁用关键帧看图标定开关与预览画布上的 API 标定按钮；台桌与球员自动交由本地识别，API 仅执行「15 类技术数值复核（纯文本特征）」与「AI 教练深度点评」。
+
+先在启动程序的环境中配置表中的变量，或在网页选择提供商后使用临时密码框。命令行只传环境变量名。自定义服务须兼容 OpenAI Chat Completions，填写可信 HTTPS 根地址，程序会追加 `/chat/completions`。切换服务时请核对目标地址和密钥所属的服务。
 
 ```powershell
+# 使用 Sub2API（自动从 SUB2API_BASE_URL / SUB2API_API_KEY 或本机 ~/.codex/config.toml 读取）
+.venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode hybrid --api-provider sub2api --api-calibrate --api-strokes --api-coach --out out/sub2api
 # 只上传标定用的少量关键帧，之后本地追踪和分拍
 .venv\Scripts\python -m mtt analyze "训练.mp4" --compute-mode hybrid --api-provider openai --api-calibrate --no-api-coach --out out/court
 # 视觉标定、逐拍精判和教练点评

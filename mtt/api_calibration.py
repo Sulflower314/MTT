@@ -2,9 +2,13 @@
 
 import base64
 import json
+import os
+import tomllib
 from collections import Counter
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
+from time import perf_counter
 from urllib.parse import urlsplit
 
 import cv2
@@ -12,8 +16,8 @@ import numpy as np
 import requests
 
 from . import court as local_court
-from .models import (ApiCalibrationResult, ClipConfig, CourtGeometry, FrameSpan,
-                     PlayerClothingProfile, PreviewAnchor)
+from .models import (ApiCalibrationResult, ApiProviderConfig, ClipConfig, CourtGeometry, FrameSpan,
+                     PlayerClothingProfile, PreviewAnchor, _session_key, infer_model_vision)
 from .rally import _activity, _preview
 from .scene import _Observation, _camera_transform, _thumbnail
 from .tracker import _clothing_histogram
@@ -30,6 +34,26 @@ class VisionUnsupported(ApiError):
 
 _NO_VISION = "当前 API 模型不支持图像输入。"
 _BAD_RESPONSE = "视觉接口返回的标定 JSON 无效或缺少一致的台网坐标。"
+_MISSING_BASE_URL = "未配置 API Base URL（可填写地址、设置 SUB2API_BASE_URL 或使用本机 Codex 配置）。"
+_TEXT_ONLY_WARNING = (
+    "当前模型仅支持纯文本（无多模态图片输入），无法解锁「API 关键帧台桌与球员看图标定」"
+    "和「多拍画面三联图视觉技术精判」；台桌与球员将自动由本地 GPU 识别，"
+    "API 仅用于技术数值复核与教练点评。"
+)
+_VISION_UNLOCKED = [
+    "API 关键帧台桌与球员看图标定",
+    "多拍画面三联图视觉技术精判",
+    "15 类技术数值复核",
+    "AI 教练深度点评",
+]
+_TEXT_UNLOCKED = [
+    "15 类技术数值复核（纯文本特征）",
+    "AI 教练深度点评",
+]
+_TEXT_LOCKED = [
+    "API 关键帧台桌与球员看图标定",
+    "多拍画面三联图视觉技术精判",
+]
 _PLAY_CONFIG = ClipConfig()
 _PROMPT = """Inspect the table tennis rally in this single camera shot. Return strict JSON only.
 Use {"frames":[...]} with one object per supplied frame and its exact integer frame_index.
@@ -49,10 +73,66 @@ top-left, not pixels or percentages. Use frame-specific boxes. If the table or n
 unclear, report low confidence. Do not guess a player's handedness when it is unclear."""
 
 
-def _endpoint(provider):
-    url = provider.base_url
-    if not url or not provider.model:
-        raise ApiError("未配置 API 地址或模型。")
+@dataclass(frozen=True)
+class _RuntimeProvider:
+    base_url: str
+    api_key: str
+    extra_headers: dict[str, str]
+    local_config_detected: bool
+    secrets: tuple[str, ...]
+
+
+def _read_codex_custom_config() -> dict:
+    try:
+        config_path = Path.home() / ".codex" / "config.toml"
+        if not config_path.is_file():
+            return {}
+        with config_path.open("rb") as handle:
+            parsed = tomllib.load(handle)
+        providers = parsed.get("model_providers") if isinstance(parsed, dict) else None
+        custom = providers.get("custom") if isinstance(providers, dict) else None
+        return custom if isinstance(custom, dict) else {}
+    except (OSError, tomllib.TOMLDecodeError, ValueError, TypeError):
+        return {}
+
+
+def _resolve_runtime_provider(provider: ApiProviderConfig) -> _RuntimeProvider:
+    """仅在请求当刻于内存中解析提供商地址与凭据，绝不回写配置或外泄。"""
+    if provider.provider != "sub2api":
+        key = provider.get_key()
+        return _RuntimeProvider(provider.base_url, key, {}, False, (key,) if key else ())
+
+    codex = _read_codex_custom_config()
+    raw_codex_url = codex.get("base_url")
+    codex_url = raw_codex_url.strip() if isinstance(raw_codex_url, str) else ""
+    raw_codex_key = codex.get("experimental_bearer_token")
+    codex_key = raw_codex_key.strip() if isinstance(raw_codex_key, str) else ""
+    raw_headers = codex.get("http_headers")
+    codex_headers = (
+        {k.strip(): v.strip() for k, v in raw_headers.items()
+         if isinstance(k, str) and isinstance(v, str) and k.strip()}
+        if isinstance(raw_headers, dict) else {}
+    )
+
+    explicit_url = provider.base_url.strip()
+    env_url = os.environ.get("SUB2API_BASE_URL", "").strip()
+    base_url = explicit_url or env_url or codex_url
+    used_codex_url = not explicit_url and not env_url and bool(codex_url)
+
+    session_key = _session_key.get()
+    env_key = os.environ.get(provider.api_key_env, "").strip()
+    api_key = session_key or env_key or codex_key
+    used_codex_key = not session_key and not env_key and bool(codex_key)
+
+    extra_headers = codex_headers if (used_codex_url or used_codex_key) and codex_headers else {}
+    local_detected = bool(env_url or codex_url or codex_key)
+    secrets = tuple(dict.fromkeys(
+        item for item in (api_key, codex_key, codex_url, env_url, *codex_headers.values()) if item
+    ))
+    return _RuntimeProvider(base_url, api_key, extra_headers, local_detected, secrets)
+
+
+def _normalize_base_url(url: str, *, auto_v1: bool = False) -> tuple[str, str]:
     try:
         parsed = urlsplit(url)
         port = parsed.port
@@ -64,8 +144,29 @@ def _endpoint(provider):
     loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
     if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
         raise ApiError("远程 API 地址必须使用 HTTPS。")
-    path = url.rstrip("/")
-    return path if parsed.path.rstrip("/").endswith("/chat/completions") else path + "/chat/completions"
+    clean = url.rstrip("/")
+    raw_path = parsed.path.rstrip("/")
+    if auto_v1 and not raw_path:
+        clean += "/v1"
+        raw_path = "/v1"
+    return clean, raw_path
+
+
+def _endpoint(provider, resolved: _RuntimeProvider | None = None):
+    resolved = resolved or _resolve_runtime_provider(provider)
+    url = resolved.base_url
+    if not url or not provider.model:
+        raise ApiError("未配置 API 地址或模型。")
+    path, raw_path = _normalize_base_url(url, auto_v1=(provider.provider == "sub2api"))
+    return path if raw_path.endswith("/chat/completions") else path + "/chat/completions"
+
+
+def _models_endpoint(provider: ApiProviderConfig, resolved: _RuntimeProvider | None = None) -> str:
+    resolved = resolved or _resolve_runtime_provider(provider)
+    path, raw_path = _normalize_base_url(resolved.base_url, auto_v1=(provider.provider == "sub2api"))
+    if raw_path.endswith("/chat/completions"):
+        return path[:-len("/chat/completions")] + "/models"
+    return path if raw_path.endswith("/models") else path + "/models"
 
 
 def _has_images(messages):
@@ -104,15 +205,20 @@ def chat_completion(provider, messages) -> str:
     images = _has_images(messages)
     if images and not provider.supports_vision:
         raise VisionUnsupported(_NO_VISION)
-    endpoint = _endpoint(provider)
-    key = provider.get_key()
+    resolved = _resolve_runtime_provider(provider)
+    endpoint = _endpoint(provider, resolved)
+    key = resolved.api_key
     if not key:
         raise ApiError("未配置 API Key。")
+    headers = {"Authorization": "Bearer " + key}
+    if resolved.extra_headers:
+        headers = {**resolved.extra_headers, **headers}
+    timeout = (5, 75) if images else (3, 20)
     try:
         # requests.post 也是旧教练测试使用的补丁入口。
-        response = requests.post(endpoint, headers={"Authorization": "Bearer " + key},
+        response = requests.post(endpoint, headers=headers,
                                  json={"model": provider.model, "messages": messages},
-                                 timeout=(3, 20), allow_redirects=False)
+                                 timeout=timeout, allow_redirects=False)
         status = getattr(response, "status_code", None)
         if isinstance(status, int) and 300 <= status < 400:
             raise ApiError("API 返回重定向，已取消请求。")
@@ -124,7 +230,10 @@ def chat_completion(provider, messages) -> str:
             raise VisionUnsupported(_NO_VISION)
         content = body["choices"][0]["message"]["content"]
         if isinstance(content, str) and content.strip():
-            return content.strip().replace(key, "[已隐藏]")
+            cleaned = content.strip()
+            for secret in resolved.secrets:
+                cleaned = cleaned.replace(secret, "[已隐藏]")
+            return cleaned
     except requests.Timeout:
         failure = "API 请求超时。"
     except (requests.RequestException, OSError):
@@ -134,6 +243,161 @@ def chat_completion(provider, messages) -> str:
     else:
         failure = "API 返回的消息为空。"
     raise ApiError(failure)
+
+
+def _vision_feature_summary(supports_vision: bool) -> tuple[list[str], list[str], str | None]:
+    if supports_vision:
+        return list(_VISION_UNLOCKED), [], None
+    return list(_TEXT_UNLOCKED), list(_TEXT_LOCKED), _TEXT_ONLY_WARNING
+
+
+def _probe_result(*, connected: bool, started: float, local_config_detected: bool,
+                  models: list[str], selected_model: str, supports_vision: bool,
+                  model_capabilities: dict[str, dict[str, bool]], error: str | None) -> dict:
+    unlocked, locked, warning = _vision_feature_summary(supports_vision)
+    return {
+        "connected": connected,
+        "latency_ms": round(max(0.0, (perf_counter() - started) * 1000.0), 1),
+        "local_config_detected": local_config_detected,
+        "models": models,
+        "selected_model": selected_model,
+        "supports_vision": supports_vision,
+        "model_capabilities": model_capabilities,
+        "unlocked_features": unlocked,
+        "locked_features": locked,
+        "vision_warning": warning,
+        "error": error,
+    }
+
+
+def probe_api_provider(provider: ApiProviderConfig, *, verify_vision: bool = False) -> dict:
+    """探测 API 连通性、拉取可用模型列表并判定多模态视觉能力（不返回任何 URL 或密钥）。"""
+    started = perf_counter()
+    resolved = _resolve_runtime_provider(provider)
+    selected_model = provider.model.strip()
+    supports_vision = infer_model_vision(provider.provider, selected_model, provider.vision_capable)
+
+    if not resolved.base_url:
+        return _probe_result(
+            connected=False, started=started, local_config_detected=resolved.local_config_detected,
+            models=[], selected_model=selected_model, supports_vision=supports_vision,
+            model_capabilities={}, error=_MISSING_BASE_URL,
+        )
+    try:
+        models_url = _models_endpoint(provider, resolved)
+    except ApiError as exc:
+        return _probe_result(
+            connected=False, started=started, local_config_detected=resolved.local_config_detected,
+            models=[], selected_model=selected_model, supports_vision=supports_vision,
+            model_capabilities={}, error=str(exc),
+        )
+    if not resolved.api_key:
+        return _probe_result(
+            connected=False, started=started, local_config_detected=resolved.local_config_detected,
+            models=[], selected_model=selected_model, supports_vision=supports_vision,
+            model_capabilities={}, error="未配置 API Key。",
+        )
+
+    headers = {"Authorization": "Bearer " + resolved.api_key}
+    if resolved.extra_headers:
+        headers = {**resolved.extra_headers, **headers}
+
+    models: list[str] = []
+    error: str | None = None
+    try:
+        response = requests.get(models_url, headers=headers, timeout=(3, 10), allow_redirects=False)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and 300 <= status < 400:
+            return _probe_result(
+                connected=False, started=started, local_config_detected=resolved.local_config_detected,
+                models=[], selected_model=selected_model, supports_vision=supports_vision,
+                model_capabilities={}, error="API 返回重定向，已取消请求。",
+            )
+        if status in (404, 405):
+            try:
+                chat_completion(provider, [{"role": "user", "content": "ping"}])
+            except ApiError as exc:
+                return _probe_result(
+                    connected=False, started=started, local_config_detected=resolved.local_config_detected,
+                    models=[], selected_model=selected_model, supports_vision=supports_vision,
+                    model_capabilities={}, error=str(exc),
+                )
+            models = [selected_model] if selected_model else []
+        elif status in (401, 403):
+            return _probe_result(
+                connected=False, started=started, local_config_detected=resolved.local_config_detected,
+                models=[], selected_model=selected_model, supports_vision=supports_vision,
+                model_capabilities={}, error="API 鉴权失败，请检查 API Key。",
+            )
+        elif isinstance(status, int) and status >= 400:
+            return _probe_result(
+                connected=False, started=started, local_config_detected=resolved.local_config_detected,
+                models=[], selected_model=selected_model, supports_vision=supports_vision,
+                model_capabilities={}, error=f"API 服务返回错误（HTTP {status}）。",
+            )
+        else:
+            response.raise_for_status()
+            body = response.json()
+            rows = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(rows, list):
+                raise ValueError("模型列表格式无效")
+            seen: set[str] = set()
+            for item in rows:
+                mid = item.get("id") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+                if isinstance(mid, str):
+                    mid = mid.strip()
+                    if mid and mid not in seen:
+                        seen.add(mid)
+                        models.append(mid)
+    except requests.Timeout:
+        return _probe_result(
+            connected=False, started=started, local_config_detected=resolved.local_config_detected,
+            models=[], selected_model=selected_model, supports_vision=supports_vision,
+            model_capabilities={}, error="API 连接超时。",
+        )
+    except (requests.RequestException, OSError):
+        return _probe_result(
+            connected=False, started=started, local_config_detected=resolved.local_config_detected,
+            models=[], selected_model=selected_model, supports_vision=supports_vision,
+            model_capabilities={}, error="API 连接失败。",
+        )
+    except (ValueError, KeyError, TypeError):
+        return _probe_result(
+            connected=False, started=started, local_config_detected=resolved.local_config_detected,
+            models=[], selected_model=selected_model, supports_vision=supports_vision,
+            model_capabilities={}, error="API 返回的模型列表格式无效。",
+        )
+
+    selected_model = selected_model or (models[0] if models else "")
+    model_capabilities = {
+        mid: {"vision": infer_model_vision(provider.provider, mid, None)}
+        for mid in models
+    }
+    supports_vision = infer_model_vision(provider.provider, selected_model, provider.vision_capable)
+
+    if verify_vision and selected_model:
+        probe_image = np.full((64, 64, 3), 208, dtype=np.uint8)
+        ok, encoded = cv2.imencode(".jpg", probe_image, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            data_url = "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii")
+            probe_target = replace(provider, model=selected_model)
+            try:
+                chat_completion(probe_target, [{"role": "user", "content": [
+                    {"type": "text", "text": "ping"},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ]}])
+            except VisionUnsupported:
+                supports_vision = False
+                if selected_model in model_capabilities:
+                    model_capabilities[selected_model] = {"vision": False}
+            except ApiError as exc:
+                error = str(exc)
+
+    return _probe_result(
+        connected=True, started=started, local_config_detected=resolved.local_config_detected,
+        models=models, selected_model=selected_model, supports_vision=supports_vision,
+        model_capabilities=model_capabilities, error=error,
+    )
 
 
 def _candidate_frames(path, span, anchor_frame):
@@ -476,7 +740,7 @@ def calibrate_scene(video_path, frame_span, config, *, scene_id=1, anchor_frame=
     indices = ()
     if not provider.supports_vision:
         return ApiCalibrationResult(reason=_NO_VISION, vision_unsupported=True)
-    if not provider.get_key():
+    if not _resolve_runtime_provider(provider).api_key:
         return ApiCalibrationResult(reason="未配置 API Key。")
     try:
         indices, reference = _candidate_frames(video_path, frame_span, anchor_frame)

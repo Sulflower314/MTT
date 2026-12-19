@@ -1,12 +1,14 @@
 """本地命令行入口。"""
 
 import argparse
+import sys
+import webbrowser
 from pathlib import Path
 
 import cv2
 
 from .pipeline import analyze_video, demo
-from .models import ApiProviderConfig, ClipConfig, ComputeConfig
+from .models import ApiProviderConfig, ClipConfig, ComputeConfig, ProgressUpdate, default_compute_mode
 from .ball import TableConfig, ball_backend_names
 from .reporting import clip_overview, overview, rally_table, scene_table
 
@@ -64,6 +66,34 @@ def _print_scan(result, config):
                 print(" | ".join(row.values()))
 
 
+def _terminal_progress(update: ProgressUpdate):
+    """Print progress on stderr so existing stdout output stays compatible."""
+    percent = max(0.0, min(100.0, float(update.percent)))
+    message = update.message or update.stage
+    details = f"{update.current}/{update.total}" if update.total else ""
+    if update.fps:
+        details += f" · {update.fps:.1f} FPS"
+    if update.eta_sec is not None:
+        details += f" · ETA {max(0.0, update.eta_sec):.1f}s"
+    text = f"\r{percent:6.2f}% {update.stage} {message} {details}".rstrip()
+    print(text, file=sys.stderr, end="", flush=True)
+    if percent >= 100.0:
+        print(file=sys.stderr, flush=True)
+
+
+def _run_web(args):
+    try:
+        import uvicorn
+        from .web.server import app
+    except ImportError as exc:
+        raise RuntimeError(f"Web 服务依赖不可用: {exc}") from exc
+    url = f"http://{args.host}:{args.port}"
+    if args.open_browser:
+        webbrowser.open(url)
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m mtt", description="MTT 乒乓球动作分析")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -76,7 +106,9 @@ def main(argv=None):
     analyze.add_argument("video", type=Path)
     _clip_arguments(analyze, "off")
     analyze.add_argument("--out", type=Path, default=Path("out"))
-    analyze.add_argument("--compute-mode", choices=("cpu", "gpu", "api", "hybrid"), default="cpu")
+    analyze.add_argument("--compute-mode", choices=("cpu", "gpu", "api", "hybrid"), default=None)
+    analyze.add_argument("--progress", action=argparse.BooleanOptionalAction, default=False,
+                         help="在终端 stderr 显示 0%% 到 100%% 进度")
     analyze.add_argument("--gpu-weights", help="本地姿态权重，默认优先 models/yolo11l-pose.pt")
     analyze.add_argument("--pose-imgsz", type=int, default=ComputeConfig.pose_imgsz)
     analyze.add_argument("--pose-conf", type=float, default=ComputeConfig.pose_conf)
@@ -97,7 +129,7 @@ def main(argv=None):
     analyze.add_argument("--ball-weights", help="本地 YOLO 检测或 TrackNet 权重")
     analyze.add_argument("--pose-device", choices=("auto", "cpu", "gpu"), default="auto")
     analyze.add_argument("--api-coach", action=argparse.BooleanOptionalAction, default=True)
-    analyze.add_argument("--api-provider", choices=("openai", "deepseek", "custom"), default="openai")
+    analyze.add_argument("--api-provider", choices=("openai", "sub2api", "deepseek", "custom"), default="openai")
     analyze.add_argument("--api-base-url", default="", help="覆盖提供商预设的 API Base URL")
     analyze.add_argument("--api-model", default="", help="覆盖提供商预设的模型")
     analyze.add_argument("--api-key-env", default="", help="密钥所在的环境变量名，默认使用提供商预设")
@@ -113,10 +145,19 @@ def main(argv=None):
         command.add_argument("--players", default="all", help="all 或以逗号分隔的球员编号")
         command.add_argument("--track-ball", action=argparse.BooleanOptionalAction, default=True)
         command.add_argument("--reid", action=argparse.BooleanOptionalAction, default=False)
+    web = commands.add_parser("web", help="启动 Starlette Web 服务")
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8765)
+    web.add_argument("--open-browser", action=argparse.BooleanOptionalAction, default=False)
     refs = analyze.add_mutually_exclusive_group()
     refs.add_argument("--ref", type=Path, help="参考视频")
     refs.add_argument("--template", choices=("auto", "forehand", "backhand"), default="auto")
     args = parser.parse_args(argv)
+    if args.command == "web":
+        try:
+            return _run_web(args)
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.exit(1, f"Web 服务启动失败: {exc}\n")
     if args.command == "scan":
         from .rally import scan_video_segments
 
@@ -130,11 +171,19 @@ def main(argv=None):
     options = dict(target_players=args.players, enable_reid=args.reid, track_ball=args.track_ball)
     try:
         if args.command == "demo":
-            report = demo(args.out, **options)
+            callback = _terminal_progress if getattr(args, "progress", False) else None
+            report = demo(args.out, progress_callback=callback, **options) if callback else demo(args.out, **options)
         else:
             provider = ApiProviderConfig(provider=args.api_provider, base_url=args.api_base_url,
                                          model=args.api_model, api_key_env=args.api_key_env)
-            config = ComputeConfig(mode=args.compute_mode, pose_device=args.pose_device,
+            auto_mode = args.compute_mode is None
+            # Keep the legacy CLI backend deterministic when the mode is
+            # implicit.  The selected mode remains hybrid on CUDA systems,
+            # while an explicit --pose-device gpu opts into GPU inference.
+            pose_device = args.pose_device
+            if auto_mode and pose_device == "auto":
+                pose_device = "cpu"
+            config = ComputeConfig(mode=args.compute_mode or default_compute_mode(), pose_device=pose_device,
                                    ball_device=args.ball_device, pose_imgsz=args.pose_imgsz,
                                    pose_conf=args.pose_conf, ball_imgsz=args.ball_imgsz, ball_conf=args.ball_conf,
                                    smooth_landmarks=args.smooth_landmarks, refine_pose=args.refine_pose,
@@ -147,8 +196,11 @@ def main(argv=None):
                                    api_provider=provider, enable_api_calibration=args.api_calibrate,
                                    enable_api_stroke_refiner=args.api_strokes)
             table = TableConfig(args.net_x, args.net_top_y, args.table_y, args.table_length_px)
-            report = analyze_video(args.video, args.out, args.ref, template=args.template,
-                                   compute_config=config, table=table, clip_config=_clip_config(args), **options)
+            callback = _terminal_progress if args.progress else None
+            kwargs = dict(compute_config=config, table=table, clip_config=_clip_config(args), **options)
+            if callback:
+                kwargs["progress_callback"] = callback
+            report = analyze_video(args.video, args.out, args.ref, template=args.template, **kwargs)
     except (OSError, ValueError, RuntimeError, cv2.error) as exc:
         parser.exit(1, f"分析失败：{exc}\n")
     print(f"共 {report.frame_count} 帧，检测到 {sum(len(p.strokes) for p in report.players)} 拍。")

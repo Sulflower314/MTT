@@ -2,6 +2,7 @@
 
 import math
 import re
+from time import perf_counter
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -11,7 +12,7 @@ import cv2
 import numpy as np
 
 from .models import (ClipConfig, CourtGeometry, FrameSpan, RallySegment, SceneSegment,
-                     VideoScanResult, skipped_idle_seconds)
+                     ProgressUpdate, VideoScanResult, skipped_idle_seconds)
 from .scene import (
     _Observation, _align, _camera_transform, _cut_score, _refine_cut,
     _slow_cadence, _thumbnail, _without_flashes,
@@ -274,8 +275,12 @@ def _merge_plays(plays, shot, config, fps):
     return merged
 
 
-def _scan_shots(path, span, info, config, sample_fps):
+def _scan_shots(path, span, info, config, sample_fps, progress_callback=None):
     shots, shot, previous = [], _Shot(span.start_frame), None
+    started = perf_counter() if progress_callback is not None else 0.0
+    total = len(span) if progress_callback is not None else 0
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate(0.0, "粗扫阶段", "开始扫描视频帧", 0, total, 0.0, None))
 
     def with_last(frames):
         index = span.start_frame - 1
@@ -287,6 +292,14 @@ def _scan_shots(path, span, info, config, sample_fps):
 
     with closing(sample_video(path, frame_span=span, sample_fps=sample_fps)) as frames:
         for current in _without_flashes(with_last(frames), info.fps):
+            if progress_callback is not None:
+                done = min(total, max(0, current.index - span.start_frame + 1))
+                elapsed = max(perf_counter() - started, 1e-9)
+                fps = done / elapsed
+                eta = (total - done) / fps if fps > 0 else None
+                progress_callback(ProgressUpdate(15.0 * done / total if total else 15.0,
+                                                 "粗扫阶段", f"已扫描 {done} / {total} 帧",
+                                                 done, total, fps, eta))
             if previous is not None:
                 transform = _camera_transform(previous.gray, current.gray)
                 cut = None
@@ -476,16 +489,23 @@ def _recommended_frame(shots, scenes, plays, rallies, span, config, fps):
     return next((p.index for shot in shots for p in shot.previews), span.start_frame)
 
 
-def scan_video_segments(video_path, clip_config=None, sample_fps=6.0):
+def scan_video_segments(video_path, clip_config=None, sample_fps=6.0, progress_callback=None):
     """扫描选区，返回覆盖整个半开帧区间的镜头和回合时间轴。"""
     config = clip_config if clip_config is not None else ClipConfig()
     if not 0 < sample_fps < math.inf:
         raise ValueError("采样帧率须为有限正数")
     info = probe_video(video_path)
     span = config.frame_span(info)
-    shots = _scan_shots(video_path, span, info, config, sample_fps)
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate(0.0, "粗扫阶段", "准备扫描视频帧", 0, len(span), 0.0, None))
+    shots = _scan_shots(video_path, span, info, config, sample_fps, progress_callback)
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate(15.0, "台网与球员锚点标定", "粗扫完成，开始标定", len(span), len(span),
+                                         0.0, None))
     plays = [_find_plays(shot.activity, info.fps, config) for shot in shots]
     scenes = _make_scenes(video_path, shots, plays, info, config.detect_scene_cuts)
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate(20.0, "台网与球员锚点标定", "场景与台网标定完成", len(span), len(span), 0.0, None))
     rallies = _make_rallies(shots, scenes, plays, config, info.fps)
     selected = sum(r.end_frame - r.start_frame for r in rallies if r.selected)
     warnings = []
@@ -496,6 +516,9 @@ def scan_video_segments(video_path, clip_config=None, sample_fps=6.0):
     if any(s.kind == "playing" and not s.has_table for s in scenes):
         warnings.append("部分镜头台面识别置信度不足，已使用保守运动判断")
     preview = _recommended_frame(shots, scenes, plays, rallies, span, config, info.fps)
-    return VideoScanResult(info, scenes, rallies, preview, preview / info.fps,
-                           selected / len(span), skipped_idle_seconds(rallies, info.fps),
-                           warnings, str(video_path))
+    result = VideoScanResult(info, scenes, rallies, preview, preview / info.fps,
+                             selected / len(span), skipped_idle_seconds(rallies, info.fps),
+                             warnings, str(video_path))
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate(100.0, "报告与图表生成完成", "扫描完成", len(span), len(span), 0.0, 0.0))
+    return result

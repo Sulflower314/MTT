@@ -151,7 +151,7 @@ def refine_strokes(path, sequences, strokes_by_player, config):
                       for stroke in strokes), key=lambda entry: (entry[1].impact_frame, entry[0]))
     pending = ((number, player, stroke) for number, (player, stroke) in enumerate(ordered, 1))
     provider = config.api
-    if ordered and not provider.get_key():
+    if ordered and not api_calibration._resolve_runtime_provider(provider).api_key:
         return ["未配置 API Key，逐拍技术沿用本地判定。"]
     use_vision = provider.supports_vision
     warnings = []
