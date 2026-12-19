@@ -77,6 +77,7 @@ class _MotionHistory:
     def __init__(self):
         self.frames = deque(maxlen=2)
         self.small = None
+        self.scale = 1.0
         self.offset = (0., 0.)
         self.mask = None
         self.brighter = None
@@ -101,17 +102,25 @@ class _MotionHistory:
         if self.lookahead is not None and self.lookahead[0] is image:
             _, gray, small, (dx, dy) = self.lookahead
         else:
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            height, width = image.shape[:2]
+            self.scale = min(1.0, 640.0 / max(height, width))
+            if self.scale < 1.0:
+                resized = cv2.resize(image, (max(1, round(width * self.scale)),
+                                             max(1, round(height * self.scale))),
+                                     interpolation=cv2.INTER_AREA)
+                gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+            else:
+                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             small = self._small(gray)
             if self.frames and self.frames[-1][0].shape != gray.shape:
                 self.__init__()
+                self.scale = min(1.0, 640.0 / max(height, width))
             dx, dy = self._translation(self.small, small)
         self.lookahead = None
         self.small = small
-        h, w = gray.shape
-        sx, sy = w/small.shape[1], h/small.shape[0]
+        sx, sy = gray.shape[1] / small.shape[1], gray.shape[0] / small.shape[0]
         ox, oy = self.offset
-        self.offset = ox + dx*sx, oy + dy*sy
+        self.offset = ox + dx * sx, oy + dy * sy
         self.mask = self.brighter = previous_brighter = None
         # 离线使用以当前帧为中心的相邻差分，流式接口无后帧时保留因果差分。
         history = [self.frames[-1]] if following is not None and self.frames else self.frames
@@ -122,18 +131,28 @@ class _MotionHistory:
             if following is not None:
                 previous_brighter = cv2.subtract(gray, previous) > 16
         if following is not None:
-            future = cv2.cvtColor(following, cv2.COLOR_BGR2GRAY)
+            if following.shape[:2] == (round(gray.shape[0] / self.scale),
+                                      round(gray.shape[1] / self.scale)) and self.scale < 1.0:
+                resized = cv2.resize(following, (gray.shape[1], gray.shape[0]),
+                                     interpolation=cv2.INTER_AREA)
+                future = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+            else:
+                future = cv2.cvtColor(following, cv2.COLOR_BGR2GRAY)
             if future.shape == gray.shape:
                 future_small = self._small(future)
                 shift = self._translation(small, future_small)
                 self.lookahead = following, future, future_small, shift
-                future = self._aligned(future, -shift[0]*sx, -shift[1]*sy)
+                future = self._aligned(future, -shift[0] * sx, -shift[1] * sy)
                 if previous_brighter is None:
                     self.mask = cv2.absdiff(gray, future) > 16
                 else:
                     self.mask &= cv2.absdiff(gray, future) > 16
                     self.brighter = previous_brighter, cv2.subtract(gray, future) > 16
         self.frames.append((gray, self.offset))
+        if self.scale < 1.0 and self.mask is not None:
+            height, width = image.shape[:2]
+            return cv2.resize(np.uint8(self.mask), (width, height),
+                              interpolation=cv2.INTER_NEAREST).astype(bool)
         return self.mask
 
     @staticmethod
@@ -176,6 +195,14 @@ def _bright_streaks(image, brighter):
     """收集比相邻两帧亮的白色球心和横向曝光拖影。"""
     if brighter is None:
         return []
+    height, width = image.shape[:2]
+    scale = min(1.0, 640.0 / max(height, width))
+    if scale < 1.0:
+        image = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))),
+                           interpolation=cv2.INTER_AREA)
+        brighter = tuple(cv2.resize(np.uint8(mask), (image.shape[1], image.shape[0]),
+                                    interpolation=cv2.INTER_NEAREST).astype(bool)
+                         for mask in brighter)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blue, green, red = cv2.split(image)
     color_range = cv2.subtract(cv2.max(cv2.max(blue, green), red),
@@ -204,7 +231,7 @@ def _bright_streaks(image, brighter):
                 continue
         moments = cv2.moments(contour)
         score = area/(a*b) + gray[box].mean()/255 + shared
-        candidates.append((score, (moments["m10"]/area, moments["m01"]/area)))
+        candidates.append((score, (moments["m10"]/area/scale, moments["m01"]/area/scale)))
     # 曝光拖影会混入背景颜色，在亮度增量上找细长、近水平的运动轮廓。
     movement = cv2.morphologyEx(np.uint8(overlap), cv2.MORPH_OPEN, np.ones((3, 5), np.uint8))
     movement = cv2.morphologyEx(movement, cv2.MORPH_CLOSE, np.ones((3, 7), np.uint8))
@@ -215,7 +242,7 @@ def _bright_streaks(image, brighter):
         area = cv2.contourArea(contour)
         if area < .28*a*b or gray[y:y+b, x:x+a].mean() < 70:
             continue
-        candidates.append((3 + area/(a*b), (x+.5*a, y+.5*b)))
+        candidates.append((3 + area/(a*b), ((x+.5*a)/scale, (y+.5*b)/scale)))
     return [xy for _, xy in sorted(candidates, reverse=True)[:12]]
 
 

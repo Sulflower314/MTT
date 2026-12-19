@@ -2,6 +2,7 @@
 
 import math
 import os
+os.environ.setdefault("OPENCV_VIDEOIO_PRIORITY_MSMF", "0")
 import subprocess
 import time
 import shutil
@@ -90,15 +91,32 @@ def _grab_frames(cap, count):
 
 
 def _seek_and_grab(cap, path, frame_index, fps):
-    # 先定位到目标之前，再使用实际解码后报告的帧位置向前校准。
-    seek_frame = max(0, frame_index - max(1, round(fps / 2)))
-    if cap.set(cv2.CAP_PROP_POS_FRAMES, seek_frame) and cap.grab():
-        position = cap.get(cv2.CAP_PROP_POS_FRAMES)
-        if 1 <= position <= frame_index + 1 and position == int(position):
-            if _grab_frames(cap, frame_index + 1 - int(position)):
-                return True
-    # 跳转不受支持、越过目标或解码失败时，从已知的原片起点校准。
-    return cap.open(str(path)) and _grab_frames(cap, frame_index + 1)
+    # 实拍长 GOP 的 seek 可能落在目标之后，按逐渐增大的窗口回退再校准。
+    back_steps = (0.5, 2.0, 5.0, 12.0)
+    tried = set()
+    for seconds in back_steps:
+        seek_frame = max(0, frame_index - max(1, round(fps * seconds)))
+        if seek_frame in tried:
+            continue
+        tried.add(seek_frame)
+        if not cap.set(cv2.CAP_PROP_POS_FRAMES, seek_frame) or not cap.grab():
+            continue
+        raw_pos = cap.get(cv2.CAP_PROP_POS_FRAMES)
+        pos = round(raw_pos)
+        if abs(raw_pos - pos) >= 1e-3 or not 1 <= pos <= frame_index + 1:
+            continue
+        if _grab_frames(cap, frame_index + 1 - pos):
+            return True
+        if seek_frame == 0:
+            break
+    # 跳转不受支持时，优先保持 FFmpeg 后端重开，避免落回 MSMF。
+    try:
+        reopened = cap.open(str(path), cv2.CAP_FFMPEG)
+    except (TypeError, AttributeError):
+        reopened = cap.open(str(path))
+    if not reopened:
+        reopened = cap.open(str(path))
+    return bool(reopened) and _grab_frames(cap, frame_index + 1)
 
 
 def _read_frames(cap, path, fps, indices):
@@ -136,6 +154,21 @@ def read_frame_at(path, frame_index=None, time_sec=None):
         if not ok or image is None:
             raise RuntimeError(f"无法解码第 {frame_index} 帧：{path}")
         return image
+
+
+def read_frames_at(path, frame_indices):
+    """一次打开视频，按升序读取指定帧并返回帧号到 BGR 图像的映射。"""
+    indices = sorted(set(frame_indices))
+    if not indices:
+        return {}
+    if any(type(index) is not int for index in indices):
+        raise ValueError("帧号必须是整数")
+    with _capture(path) as cap:
+        info = _video_info(cap)
+        if any(index < 0 or index >= info.frame_count for index in indices):
+            raise ValueError("帧号超出视频范围")
+        return {index: image for index, _, image in
+                _read_frames(cap, path, info.fps, indices)}
 
 
 def read_video_range(path, frame_span=None, end_frame=None, *, start_frame=None):

@@ -1,8 +1,10 @@
 """按原片帧发送球员裁剪图与本地逐拍特征，校验精判结果。"""
 
 import base64
+import contextvars
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from bisect import bisect_left
 from collections import Counter
 from itertools import islice
@@ -12,8 +14,8 @@ import cv2
 import numpy as np
 
 from . import api_calibration
-from .models import MEDIAPIPE_LANDMARK_NAMES, TECHNIQUES
-from .video import read_frame_at
+from .models import MEDIAPIPE_LANDMARK_NAMES, ProgressUpdate, TECHNIQUES
+from .video import read_frame_at, read_frames_at
 
 
 _BATCH_SIZE = 5
@@ -58,14 +60,17 @@ def _roi(sequence, indices):
     return max(0., x1 - dx), max(0., y1 - dy), min(1., x2 + dx), min(1., y2 + dy)
 
 
-def _triptych(path, sequence, indices):
+def _triptych(path, sequence, indices, frame_cache=None):
     roi = _roi(sequence, indices)
     if roi is None:
         return None
     panels = []
     try:
         for index in indices:
-            image = read_frame_at(path, frame_index=index)
+            image = (frame_cache.get(index) if frame_cache is not None
+                     else read_frame_at(path, frame_index=index))
+            if image is None:
+                return None
             height, width = image.shape[:2]
             x1, y1, x2, y2 = (int(roi[0] * width), int(roi[1] * height),
                               math.ceil(roi[2] * width), math.ceil(roi[3] * height))
@@ -145,7 +150,7 @@ def _apply_response(content, batch, images):
     return updated
 
 
-def refine_strokes(path, sequences, strokes_by_player, config):
+def refine_strokes(path, sequences, strokes_by_player, config, progress_callback=None):
     """批量更新有效精判，返回可直接写入报告的安全提示。"""
     ordered = sorted(((player, stroke) for player, strokes in strokes_by_player.items()
                       for stroke in strokes), key=lambda entry: (entry[1].impact_frame, entry[0]))
@@ -156,30 +161,127 @@ def refine_strokes(path, sequences, strokes_by_player, config):
     use_vision = provider.supports_vision
     warnings = []
     unrefined = 0
-    # 文本批次不带图片，可合并更多拍次，限制长视频的单次上下文。
-    while batch := list(islice(pending, _BATCH_SIZE if use_vision else 32)):
-        images = {}
-        if use_vision:
-            for number, player, stroke in batch:
+    # 先固定批次，视觉模式下所有阶段帧只从视频解码一遍。
+    batch_size = _BATCH_SIZE if use_vision else 32
+    batches = []
+    while batch := list(islice(pending, batch_size)):
+        batches.append(batch)
+    frame_cache = {}
+    if use_vision and batches:
+        all_indices = []
+        for batch in batches:
+            for _, player, stroke in batch:
                 frames = _phase_frames(stroke)
-                if frames is not None and (url := _triptych(path, sequences[player], frames)):
-                    images[number] = frames, url
-        try:
+                if frames is not None:
+                    all_indices.extend(frames)
+        if all_indices:
             try:
-                content = api_calibration.chat_completion(provider, _messages(batch, images))
-            except api_calibration.VisionUnsupported:
-                if not images:
-                    raise
-                warnings.append("精判接口拒绝图像，已切换到纯文本特征。")
-                use_vision = False
-                images = {}
-                content = api_calibration.chat_completion(provider, _messages(batch, images))
-            unrefined += len(batch) - _apply_response(content, batch, images)
+                frame_cache = read_frames_at(path, all_indices)
+            except (OSError, RuntimeError, ValueError):
+                # 兼容旧的调用方和测试替换，真实视频仍走上面的单遍路径。
+                for index in sorted(set(all_indices)):
+                    try:
+                        frame_cache[index] = read_frame_at(path, frame_index=index)
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+
+    def emit(percent, message, current, total):
+        if progress_callback is not None:
+            progress_callback(ProgressUpdate(percent, "API 细类技术精判", message,
+                                             current, total, 0.0, None))
+
+    total_batches = len(batches)
+    completed = 0
+
+    def make_request(batch, images):
+        messages = _messages(batch, images)
+        return api_calibration.chat_completion(provider, messages)
+
+    def images_for(batch, enabled):
+        if not enabled:
+            return {}
+        result = {}
+        for number, player, stroke in batch:
+            frames = _phase_frames(stroke)
+            if frames is not None and (url := _triptych(path, sequences[player], frames, frame_cache)):
+                result[number] = frames, url
+        return result
+
+    def apply(batch, images, content):
+        nonlocal unrefined
+        unrefined += len(batch) - _apply_response(content, batch, images)
+
+    if use_vision and batches:
+        first = batches[0]
+        first_images = images_for(first, True)
+        emit(75.0, f"正在请求云端模型精判第 1 / {total_batches} 批（共 {len(ordered)} 拍）…", 0, total_batches)
+        try:
+            apply(first, first_images, make_request(first, first_images))
+            completed = 1
+        except api_calibration.VisionUnsupported:
+            if not first_images:
+                raise
+            warnings.append("精判接口拒绝图像，已切换到纯文本特征。")
+            use_vision = False
+            if len(batches) > 1:
+                # 纯文本上下文更大，合并剩余视觉批次，避免降级时重复请求。
+                batches = [first, [row for batch in batches[1:] for row in batch]]
+                total_batches = len(batches)
         except api_calibration.ApiError:
             warnings.append("精判接口不可用，未更新的击球沿用本地细分。")
-            break
+            unrefined += len(first)
+            batches = []
         except (ValueError, TypeError, RecursionError):
-            unrefined += len(batch)
+            unrefined += len(first)
+            completed = 1
+
+    if use_vision and completed < total_batches:
+        remaining = batches[completed:]
+        # 首批已确认支持视觉后，剩余批次在两个工作线程中并发请求。
+        requests = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for offset, batch in enumerate(remaining, completed):
+                images = images_for(batch, True)
+                emit(75.0 + 8.5 * offset / total_batches,
+                     f"正在请求云端模型精判第 {offset + 1} / {total_batches} 批（共 {len(ordered)} 拍）…",
+                     offset, total_batches)
+                context = contextvars.copy_context()
+                requests.append((offset, batch, images,
+                                 pool.submit(context.run, make_request, batch, images)))
+            for offset, batch, images, future in requests:
+                try:
+                    apply(batch, images, future.result())
+                except api_calibration.VisionUnsupported:
+                    warnings.append("精判接口拒绝图像，已切换到纯文本特征。")
+                    use_vision = False
+                    unrefined += len(batch)
+                    break
+                except api_calibration.ApiError:
+                    warnings.append("精判接口不可用，未更新的击球沿用本地细分。")
+                    unrefined += len(batch)
+                except (ValueError, TypeError, RecursionError):
+                    unrefined += len(batch)
+                completed = offset + 1
+                emit(75.0 + 8.5 * completed / total_batches,
+                     f"已完成云端模型精判第 {completed} / {total_batches} 批", completed, total_batches)
+
+    if not use_vision and batches:
+        start = completed if completed else 0
+        for index, batch in enumerate(batches[start:], start):
+            emit(75.0 + 8.5 * index / total_batches,
+                 f"正在请求云端模型精判第 {index + 1} / {total_batches} 批（共 {len(ordered)} 拍）…",
+                 index, total_batches)
+            try:
+                apply(batch, {}, make_request(batch, {}))
+            except api_calibration.ApiError:
+                warnings.append("精判接口不可用，未更新的击球沿用本地细分。")
+                unrefined += len(batch)
+                break
+            except (ValueError, TypeError, RecursionError):
+                unrefined += len(batch)
+            completed = index + 1
+            emit(75.0 + 8.5 * completed / total_batches,
+                 f"已完成云端模型精判第 {completed} / {total_batches} 批", completed, total_batches)
     if unrefined:
         warnings.append(f"{unrefined} 拍缺少有效精判结果，已保留本地细分。")
     return warnings

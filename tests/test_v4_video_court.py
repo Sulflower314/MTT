@@ -53,7 +53,7 @@ def test_probe_seek_and_read_range(numbered_video):
         video.read_frame_at(path, 0, 0)
 
 
-@pytest.mark.parametrize("landing", ["previous_keyframe", "overshoot"])
+@pytest.mark.parametrize("landing", ["previous_keyframe", "overshoot", "unrecoverable_overshoot"])
 def test_seek_calibrates_after_grab(numbered_video, monkeypatch, landing):
     path, fps = numbered_video
 
@@ -69,7 +69,7 @@ def test_seek_calibrates_after_grab(numbered_video, monkeypatch, landing):
         def release(self):
             self.released = True
 
-        def open(self, _):
+        def open(self, *_):
             self.reopened += 1
             self.next_frame = 0
             return True
@@ -77,7 +77,12 @@ def test_seek_calibrates_after_grab(numbered_video, monkeypatch, landing):
         def set(self, prop, index):
             assert prop == cv2.CAP_PROP_POS_FRAMES
             self.reported_seek = index
-            self.next_frame = index // 12 * 12 if landing == "previous_keyframe" else index + 18
+            if landing == "previous_keyframe":
+                self.next_frame = index // 12 * 12
+            elif landing == "overshoot":
+                self.next_frame = index + 18
+            else:
+                self.next_frame = 88
             return True
 
         def get(self, prop):
@@ -98,9 +103,9 @@ def test_seek_calibrates_after_grab(numbered_video, monkeypatch, landing):
             return True, np.full((2, 2, 3), self.next_frame - 1, np.uint8)
 
     capture = Capture()
-    monkeypatch.setattr(video.cv2, "VideoCapture", lambda _: capture)
+    monkeypatch.setattr(video.cv2, "VideoCapture", lambda *_: capture)
     assert (video.read_frame_at(path, 76) == 76).all()
-    assert capture.reopened == (landing == "overshoot")
+    assert capture.reopened == (landing == "unrecoverable_overshoot")
     assert capture.released
 
 

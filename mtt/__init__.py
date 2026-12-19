@@ -23,7 +23,8 @@ from .api_calibration import calibrate_scene, probe_api_provider
 from .taxonomy import classify_strokes
 from .tracker import preview_players
 from .rally import format_timecode, parse_timecode, scan_video_segments
-from .video import probe_video, read_frame_at, read_video_range, read_video_spans, sample_video
+from .video import (probe_video, read_frame_at, read_frames_at, read_video_range, read_video_spans,
+                    sample_video)
 
 __all__ = [
     "ApiCalibrationResult", "ApiProviderConfig", "TECHNIQUES", "api_key_scope", "infer_model_vision",
@@ -32,7 +33,7 @@ __all__ = [
     "AnalysisReport", "BallDetector", "register_ball_detector",
     "ClipConfig", "FrameSpan", "TimelineMap", "SceneSegment", "RallySegment",
     "VideoInfo", "VideoScanResult", "PreviewAnchor",
-    "probe_video", "read_frame_at", "read_video_range", "read_video_spans", "sample_video",
+    "probe_video", "read_frame_at", "read_frames_at", "read_video_range", "read_video_spans", "sample_video",
     "parse_timecode", "format_timecode", "scan_video_segments",
     "BallDiagnostics", "CourtGeometry", "PlayerClothingProfile", "ProgressUpdate", "default_compute_mode", "detect_court", "preview_players",
     "BallPoint", "BallTrack", "ComputeConfig", "PlayerReport",
