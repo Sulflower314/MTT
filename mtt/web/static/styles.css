@@ -1070,12 +1070,24 @@ button:disabled {
   pointer-events: auto;
 }
 
-.calibration-svg.mode-roi {
+.calibration-svg.mode-roi,
+.calibration-svg.mode-table4,
+.calibration-svg.mode-net4,
+.calibration-svg.mode-crop {
+  cursor: crosshair;
+}
+
+.calibration-svg.mode-table4 *,
+.calibration-svg.mode-net4 * {
   cursor: crosshair;
 }
 
 .calibration-svg.mode-net {
   cursor: cell;
+}
+
+.cal-rubber-band {
+  pointer-events: none;
 }
 
 .svg-player-group {
@@ -1158,39 +1170,144 @@ button:disabled {
   bottom: 12px;
   left: 50%;
   transform: translateX(-50%);
-  padding: 5px 12px;
+  padding: 5px 13px;
   border-radius: var(--radius-pill);
-  background: rgba(6, 8, 11, 0.86);
+  background: rgba(6, 8, 11, 0.88);
+  backdrop-filter: blur(8px);
   border: 1px solid rgba(6, 182, 212, 0.42);
   color: var(--cyan-bright);
   font-size: 11.5px;
+  white-space: nowrap;
+  max-width: calc(100% - 28px);
+  overflow: hidden;
+  text-overflow: ellipsis;
   z-index: 16;
   pointer-events: none;
 }
 
-/* 标定工具条 */
+.viewport-hud-hint[data-mode="table4"] {
+  border-color: rgba(16, 185, 129, 0.52);
+  color: var(--accent-bright);
+}
+
+.viewport-hud-hint[data-mode="net4"] {
+  border-color: rgba(34, 211, 238, 0.52);
+  color: var(--cyan-bright);
+}
+
+.viewport-hud-hint[data-mode="crop"] {
+  border-color: rgba(245, 158, 11, 0.52);
+  color: #FCD34D;
+}
+
+/* 标定工具条（扁平去盒套盒 + 1px 竖分割线） */
 .calibration-toolbar {
-  padding: 9px 20px;
+  padding: 10px 20px;
   background: var(--bg-surface);
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cal-toolbar-primary {
+  display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 6px 8px;
   flex-wrap: wrap;
 }
 
 .cal-tool-group {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
+}
+
+.cal-tool-aux {
+  margin-left: auto;
+}
+
+.cal-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border-subtle);
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.cal-group-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  user-select: none;
+  margin-right: 1px;
+}
+
+.btn-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border-medium);
+  color: var(--text-primary);
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.btn-tool svg {
+  width: 13.5px;
+  height: 13.5px;
+  flex-shrink: 0;
+}
+
+.btn-tool:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--border-strong);
+}
+
+.btn-tool-table.active {
+  background: var(--accent-dim);
+  border-color: rgba(16, 185, 129, 0.62);
+  color: var(--accent-bright);
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.22);
+}
+
+.btn-tool-net.active {
+  background: var(--cyan-dim);
+  border-color: rgba(34, 211, 238, 0.62);
+  color: var(--cyan-bright);
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.22);
+}
+
+.btn-tool-crop.active {
+  background: var(--amber-dim);
+  border-color: rgba(245, 158, 11, 0.62);
+  color: #FCD34D;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.22);
+}
+
+.cal-reset-btn:hover:not(:disabled) {
+  color: #FDA4AF;
+  background: rgba(244, 63, 94, 0.12);
 }
 
 .cal-status-strip {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  margin-left: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
   flex-wrap: wrap;
 }
 
@@ -2786,9 +2903,10 @@ button:disabled {
 .crop-presets {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   flex-wrap: wrap;
-  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .crop-presets[hidden] {
@@ -2878,7 +2996,13 @@ button:disabled {
 
 .manual-point-handle,
 .crop-handle {
+  pointer-events: auto;
   cursor: grab;
+}
+
+.manual-point-handle:hover .handle-vis,
+.crop-handle:hover {
+  filter: brightness(1.18) drop-shadow(0 0 6px rgba(255, 255, 255, 0.35));
 }
 
 .manual-point-handle:active,
@@ -2886,8 +3010,13 @@ button:disabled {
   cursor: grabbing;
 }
 
-.calibration-svg.mode-crop {
-  cursor: crosshair;
+.crop-rect {
+  pointer-events: none;
+}
+
+.calibration-svg.mode-crop .crop-rect {
+  pointer-events: all;
+  cursor: move;
 }
 
 .trim-cal-anchor {

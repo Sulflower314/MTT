@@ -671,9 +671,20 @@ def _court(reading, group, width, height):
     def clipped(rect):
         return tuple(map(float, np.clip(rect, 0, (width, height) * 2)))
 
-    return CourtGeometry(width, height, tuple(map(tuple, quad.tolist())), clipped(box), table_y,
-                         net_x, net_top, tuple(map(tuple, posts.tolist())), confidence, orientation,
-                         tuple(map(clipped, zones)), clipped(envelope), "api_vision", view)
+    def clipped_points(points):
+        return tuple(tuple(map(float, point)) for point in np.clip(points, 0, (width, height)))
+
+    table_polygon = local_court.order_table_polygon(clipped_points(quad))
+    clipped_posts = clipped_points(posts)
+    net_polygon = local_court._net_polygon_from_posts(clipped_posts, table_y, width=width, height=height)
+    if len(net_polygon) != 4:
+        fallback_posts = ((float(net_x), float(net_top)), (float(net_x), float(net_top)))
+        net_polygon = local_court._net_polygon_from_posts(fallback_posts, table_y, width=width, height=height)
+
+    return CourtGeometry(width, height, table_polygon, clipped(box), table_y,
+                         net_x, net_top, clipped_posts, confidence, orientation,
+                         tuple(map(clipped, zones)), clipped(envelope), "api_vision", view,
+                         **local_court._geometry_kwargs(net_polygon))
 
 
 def _vote(values, fallback):

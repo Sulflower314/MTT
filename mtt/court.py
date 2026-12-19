@@ -55,12 +55,62 @@ def fuse_polygons(polygons):
                  for index in range(4))
 
 
-def _net_polygon_from_posts(posts, table_y):
+def order_table_polygon(points):
+    """将四个台面角点整理为顺时针（左上→右上→右下→左下）。"""
+    array = np.asarray(points, dtype=np.float32)
+    if array.shape != (4, 2):
+        return tuple(tuple(map(float, point)) for point in array)
+    hull = cv2.convexHull(array, clockwise=False).reshape(-1, 2)
+    if len(hull) == 4 and cv2.contourArea(hull) >= 1e-3:
+        ordered = np.roll(hull, -int(np.argmin(hull.sum(axis=1))), axis=0)
+        return tuple((float(point[0]), float(point[1])) for point in ordered)
+    return tuple((float(point[0]), float(point[1])) for point in array)
+
+
+def _net_polygon_from_posts(posts, table_y, *, width=None, height=None):
+    """根据两根网柱顶点与台面高度生成有序 4 点球网多边形 [top_left, top_right, bot_right, bot_left]。"""
     posts = np.asarray(posts, dtype=np.float32)
-    if posts.shape != (2, 2):
+    if posts.shape != (2, 2) or not np.all(np.isfinite(posts)):
         return ()
-    base = np.column_stack((posts[:, 0], np.full(2, float(table_y))))
-    return tuple(tuple(map(float, point)) for point in (posts[0], posts[1], base[1], base[0]))
+    ty = float(table_y)
+    if not math.isfinite(ty):
+        ty = float(posts[:, 1].max()) + 8.0
+    w = float(width) if width is not None and float(width) > 0 else None
+    h = float(height) if height is not None and float(height) > 0 else None
+    if posts[0, 0] < posts[1, 0] or (posts[0, 0] == posts[1, 0] and posts[0, 1] <= posts[1, 1]):
+        p0, p1 = posts[0], posts[1]
+    else:
+        p0, p1 = posts[1], posts[0]
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    if w is not None:
+        x0 = float(np.clip(x0, 0.0, w))
+        x1 = float(np.clip(x1, 0.0, w))
+    dx = x1 - x0
+    if dx >= 4.0:
+        lift = max(4.0, ty - 0.5 * (y0 + y1))
+        bot0 = ty if y0 < ty - 1.0 else y0 + lift
+        bot1 = ty if y1 < ty - 1.0 else y1 + lift
+        if h is not None:
+            bot0 = min(h, max(bot0, min(4.0, h)))
+            y0 = max(0.0, min(y0, bot0 - min(2.0, bot0)))
+            bot1 = min(h, max(bot1, min(4.0, h)))
+            y1 = max(0.0, min(y1, bot1 - min(2.0, bot1)))
+        return ((x0, y0), (x1, y1), (x1, bot1), (x0, bot0))
+    cx = 0.5 * (x0 + x1)
+    half_w = max(4.0, min(8.0, 0.008 * w)) if w is not None else 4.0
+    if w is not None:
+        half_w = min(half_w, max(1.0, 0.25 * w))
+        x0 = max(0.0, min(w - 2.0 * half_w, cx - half_w))
+        x1 = min(w, x0 + 2.0 * half_w)
+    else:
+        x0, x1 = cx - half_w, cx + half_w
+    top_y = min(y0, y1)
+    bot_y = max(ty, max(y0, y1), top_y + 8.0)
+    if h is not None:
+        bot_y = min(h, max(bot_y, min(4.0, h)))
+        top_y = max(0.0, min(top_y, bot_y - min(4.0, bot_y)))
+    return ((x0, top_y), (x1, top_y), (x1, bot_y), (x0, bot_y))
 
 
 def _geometry_kwargs(net_polygon):
@@ -447,9 +497,8 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
         quad = manual_quad.copy()
         orientation = "side" if np.linalg.norm(quad[1] - quad[0]) >= \
             np.linalg.norm(quad[3] - quad[0]) else "end"
-        center = (quad[0] + quad[1]) / 2
-        net_base = center.copy()
-        posts = np.float32((center, (quad[2] + quad[3]) / 2))
+        net_quad = quad if orientation == "side" else np.roll(quad, -1, axis=0)
+        net_base, posts, _ = _net(net_quad, lines[:0])
         confidence = .95
         source = "manual"
     else:
@@ -510,7 +559,7 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
 
     # table_y 与 net_top_y 沿用 TableConfig 的标量语义。
     table_y = manual.get("table_y", float(net_base[1]))
-    if manual.get("net_top_y", -1) >= table_y:
+    if "net_top_y" in manual and manual["net_top_y"] >= table_y:
         lift = max(1., net_base[1] - posts[:, 1].mean())
         table_y = min(height, manual["net_top_y"] + lift)
     if table_y != net_base[1] and roi is None:
@@ -554,11 +603,38 @@ def detect_court(video_path: str | PathLike, table: "TableConfig | None" = None,
     def clip_points(points):
         return tuple(tuple(map(float, point)) for point in np.clip(points, 0, (width, height)))
 
-    effective_net_polygon = net_polygon if net_polygon is not None else _net_polygon_from_posts(posts, table_y)
-    effective_net_polygon = clip_points(effective_net_polygon) if effective_net_polygon else ()
-    return CourtGeometry(width=width, height=height, table_polygon=clip_points(quad),
-                         table_bbox=clip_rect(box), table_y=float(table_y), net_x=float(net_x),
-                         net_top_y=net_top, net_posts=clip_points(posts), confidence=float(confidence),
+    def is_valid_poly(points):
+        try:
+            return validate_polygon(points) is not None
+        except (ValueError, TypeError):
+            return False
+
+    clipped_box = clip_rect(box)
+    clipped_quad = clip_points(quad)
+    effective_table_polygon = clipped_quad if manual_quad is not None else order_table_polygon(clipped_quad)
+    if not is_valid_poly(effective_table_polygon):
+        fallback_quad = tuple(tuple(map(float, point)) for point in _rectangle(clipped_box))
+        if not is_valid_poly(fallback_quad):
+            clipped_box = clip_rect((0.20 * width, 0.54 * height, 0.80 * width, 0.66 * height))
+            fallback_quad = tuple(tuple(map(float, point)) for point in _rectangle(clipped_box))
+        effective_table_polygon = order_table_polygon(fallback_quad)
+
+    clipped_posts = clip_points(posts)
+    if net_polygon is not None:
+        effective_net_polygon = clip_points(net_polygon)
+    else:
+        effective_net_polygon = _net_polygon_from_posts(clipped_posts, table_y, width=width, height=height)
+    if not is_valid_poly(effective_net_polygon):
+        effective_net_polygon = _net_polygon_from_posts(clipped_posts, table_y, width=width, height=height)
+    if not is_valid_poly(effective_net_polygon):
+        safe_net_x = float(np.clip(net_x, 0.0, width)) if math.isfinite(net_x) else 0.5 * width
+        safe_net_top = float(np.clip(net_top, 0.0, height)) if math.isfinite(net_top) else 0.48 * height
+        safe_table_y = float(np.clip(table_y, 0.0, height)) if math.isfinite(table_y) else 0.60 * height
+        fallback_posts = ((safe_net_x, safe_net_top), (safe_net_x, safe_net_top))
+        effective_net_polygon = _net_polygon_from_posts(fallback_posts, safe_table_y, width=width, height=height)
+    return CourtGeometry(width=width, height=height, table_polygon=effective_table_polygon,
+                         table_bbox=clipped_box, table_y=float(table_y), net_x=float(net_x),
+                         net_top_y=net_top, net_posts=clipped_posts, confidence=float(confidence),
                          orientation=orientation, player_zones=tuple(map(clip_rect, zones)),
                          ball_envelope=clip_rect(envelope), source=source,
                          **_geometry_kwargs(effective_net_polygon))

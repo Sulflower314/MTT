@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import mimetypes
 import os
 import uuid
@@ -18,7 +19,9 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from .. import calibrate_scene, default_compute_mode, preview_players, probe_api_provider, probe_video, read_frame_at
+from .. import court as local_court
 from ..models import ApiProviderConfig, ClipConfig, ComputeConfig, FrameSpan, api_key_scope, dataclass_to_dict
+from ..video import draw_court
 from ..gpu_monitor import query_gpu_status
 from .jobs import JobManager, _safe_config, _safe_table
 
@@ -30,8 +33,10 @@ def _quad_value(value: Any, name: str) -> tuple[int, ...] | None:
         value = value.replace("，", ",").split(",")
     if not isinstance(value, (list, tuple)) or len(value) != 4:
         raise ValueError(f"{name} 必须包含 4 个数字")
+    if any(isinstance(item, bool) for item in value):
+        raise ValueError(f"{name} 坐标必须为有限整数")
     numbers = tuple(float(item) for item in value)
-    if any(not number.is_integer() for number in numbers):
+    if any(not math.isfinite(number) or not number.is_integer() for number in numbers):
         raise ValueError(f"{name} 坐标必须为整数")
     return tuple(int(number) for number in numbers)
 
@@ -45,8 +50,120 @@ def _polygon_value(value: Any, name: str) -> list[tuple[float, float]] | None:
     for point in value:
         if not isinstance(point, (list, tuple)) or len(point) != 2:
             raise ValueError(f"{name} 的点必须是 [x, y]")
-        result.append((float(point[0]), float(point[1])))
+        if isinstance(point[0], bool) or isinstance(point[1], bool):
+            raise ValueError(f"{name} 坐标必须为有限数字")
+        x, y = float(point[0]), float(point[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError(f"{name} 坐标必须为有限数字")
+        result.append((x, y))
     return result
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _validated_poly_list(value: Any) -> list[list[float]] | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    pts: list[list[float]] = []
+    for point in value:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            return None
+        x, y = _finite_float(point[0]), _finite_float(point[1])
+        if x is None or y is None:
+            return None
+        pts.append([x, y])
+    try:
+        local_court.validate_polygon(pts)
+    except ValueError:
+        return None
+    return pts
+
+
+def _finite_posts(value: Any) -> list[list[float]] | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    pts: list[list[float]] = []
+    for point in value:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            return None
+        x, y = _finite_float(point[0]), _finite_float(point[1])
+        if x is None or y is None:
+            return None
+        pts.append([x, y])
+    return pts
+
+
+def _ensure_court_polygons(court_data: dict[str, Any] | None) -> None:
+    """确保 court JSON 始终包含有限且非退化的有序 4 点 table_polygon 与 4 点 net_polygon。"""
+    if not isinstance(court_data, dict):
+        return
+    width = _finite_float(court_data.get("width")) or 0.0
+    height = _finite_float(court_data.get("height")) or 0.0
+    w_arg = width if width > 0 else None
+    h_arg = height if height > 0 else None
+
+    table_poly = _validated_poly_list(court_data.get("table_polygon"))
+    if table_poly is None:
+        bbox = court_data.get("table_bbox")
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            coords = [_finite_float(v) for v in bbox]
+            if all(v is not None for v in coords):
+                x1, y1, x2, y2 = coords  # type: ignore[misc]
+                table_poly = _validated_poly_list([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
+        if table_poly is None and width > 0 and height > 0:
+            x1, y1, x2, y2 = 0.20 * width, 0.54 * height, 0.80 * width, 0.66 * height
+            table_poly = _validated_poly_list([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
+        if table_poly is None:
+            table_poly = []
+    court_data["table_polygon"] = table_poly
+
+    net_poly = _validated_poly_list(court_data.get("net_polygon"))
+    if net_poly is None:
+        posts = _finite_posts(court_data.get("net_posts")) or _finite_posts(court_data.get("net_line"))
+        if posts is None:
+            nx = _finite_float(court_data.get("net_x"))
+            ny = _finite_float(court_data.get("net_top_y"))
+            if nx is None and len(table_poly) == 4:
+                nx = sum(p[0] for p in table_poly) / 4.0
+            if ny is None and len(table_poly) == 4:
+                ny = min(p[1] for p in table_poly) - 12.0
+            if nx is not None and ny is not None:
+                posts = [[nx, ny], [nx, ny]]
+        table_y = _finite_float(court_data.get("table_y"))
+        if table_y is None:
+            bbox = court_data.get("table_bbox")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                by1, by2 = _finite_float(bbox[1]), _finite_float(bbox[3])
+                if by1 is not None and by2 is not None:
+                    table_y = 0.5 * (by1 + by2)
+            if table_y is None and len(table_poly) == 4:
+                table_y = sum(p[1] for p in table_poly) / 4.0
+            elif table_y is None and height > 0:
+                table_y = 0.60 * height
+        if posts is not None and table_y is not None:
+            generated = local_court._net_polygon_from_posts(posts, table_y, width=w_arg, height=h_arg)
+            net_poly = _validated_poly_list(generated)
+        if net_poly is None and width > 0 and height > 0:
+            default_posts = [[0.5 * width, 0.48 * height], [0.5 * width, 0.48 * height]]
+            generated = local_court._net_polygon_from_posts(default_posts, 0.60 * height, width=w_arg, height=h_arg)
+            net_poly = _validated_poly_list(generated)
+        if net_poly is None:
+            net_poly = []
+    court_data["net_polygon"] = net_poly
+
+    posts = _finite_posts(court_data.get("net_posts"))
+    if posts is None:
+        posts = [list(net_poly[0]), list(net_poly[1])] if len(net_poly) == 4 else []
+    court_data["net_posts"] = posts
+    court_data["net_line"] = [list(p) for p in posts] if len(posts) == 2 else None
 
 
 def _uncrop_court_and_players(court_data: dict[str, Any] | None, players: list[dict[str, Any]],
@@ -62,21 +179,29 @@ def _uncrop_court_and_players(court_data: dict[str, Any] | None, players: list[d
     if court_data is not None:
         for key in ("table_polygon", "net_polygon", "net_posts", "net_line"):
             pts = court_data.get(key)
-            if isinstance(pts, list):
+            if isinstance(pts, (list, tuple)):
                 court_data[key] = [[float(p[0]) + cx1, float(p[1]) + cy1] for p in pts if len(p) >= 2]
         for key in ("table_bbox", "ball_envelope"):
             box = court_data.get(key)
-            if isinstance(box, list) and len(box) == 4:
+            if isinstance(box, (list, tuple)) and len(box) == 4:
                 court_data[key] = [float(box[0]) + cx1, float(box[1]) + cy1,
                                    float(box[2]) + cx1, float(box[3]) + cy1]
+        zones = court_data.get("player_zones")
+        if isinstance(zones, (list, tuple)):
+            court_data["player_zones"] = [
+                [float(z[0]) + cx1, float(z[1]) + cy1, float(z[2]) + cx1, float(z[3]) + cy1]
+                for z in zones if isinstance(z, (list, tuple)) and len(z) == 4
+            ]
         if court_data.get("net_x") is not None:
             court_data["net_x"] = float(court_data["net_x"]) + cx1
         for key in ("net_top_y", "table_y"):
             if court_data.get(key) is not None:
                 court_data[key] = float(court_data[key]) + cy1
+        court_data["width"] = int(width)
+        court_data["height"] = int(height)
     for player in players:
         box = player.get("bbox")
-        if isinstance(box, list) and len(box) == 4:
+        if isinstance(box, (list, tuple)) and len(box) == 4:
             player["bbox"] = [float(box[0]) + cx1, float(box[1]) + cy1,
                               float(box[2]) + cx1, float(box[3]) + cy1]
 
@@ -256,6 +381,9 @@ class MTTWeb:
         data = await request.json()
         try:
             info = probe_video(path)
+            scope = str(data.get("scope") or "all").strip().lower()
+            if scope not in ("all", "players", "court"):
+                raise ValueError("scope 仅支持 all、players 或 court")
             crop_rect = _quad_value(data.get("crop_rect"), "crop_rect")
             table_polygon = _polygon_value(data.get("table_polygon"), "table_polygon")
             net_polygon = _polygon_value(data.get("net_polygon"), "net_polygon")
@@ -275,20 +403,44 @@ class MTTWeb:
                 config_data["api_provider"] = ApiProviderConfig(**{k: v for k, v in provider.items() if k in allowed_prov})
             config = ComputeConfig(**{key: value for key, value in config_data.items()
                                      if key in ComputeConfig.__dataclass_fields__})
+            scene_id = int(data.get("scene_id", 1))
+            safe_table = _safe_table(data.get("table"))
             court = None
             anchor = None
             notice = None
-            if data.get("use_api_calibration"):
+            used_local_crop = False
+            use_api = bool(data.get("use_api_calibration")) and scope != "players"
+
+            if use_api:
                 clip = ClipConfig(start_sec=float(data.get("start_sec", 0.0)),
                                   end_sec=float(data.get("end_sec") or info.duration_sec))
                 with api_key_scope(data.get("api_key", "")):
                     calibration = calibrate_scene(path, clip.frame_span(info), config,
-                                                  scene_id=int(data.get("scene_id", 1)), anchor_frame=frame_index)
+                                                  scene_id=scene_id, anchor_frame=frame_index)
                 court, anchor, notice = calibration.court, calibration.anchor, calibration.reason or None
-            if anchor is None:
+
+            if scope == "court":
+                if court is None:
+                    court = local_court.detect_court(
+                        path, table=safe_table, court_roi=config.court_roi,
+                        anchor_frame=frame_index,
+                        crop_rect=tuple(map(int, crop_rect)) if crop_rect is not None else None,
+                        table_polygon=table_polygon, net_polygon=net_polygon,
+                    )
+                    used_local_crop = crop_rect is not None
+                    image = read_frame_at(
+                        path, frame_index=frame_index,
+                        crop_rect=tuple(map(int, crop_rect)) if crop_rect is not None else None,
+                    )
+                    annotated = draw_court(image.copy(), court)
+                    image = annotated if annotated is not None else image
+                else:
+                    image = anchor.image if anchor is not None else read_frame_at(path, frame_index=frame_index)
+                from ..models import PreviewAnchor
+                anchor = PreviewAnchor(frame_index, scene_id, image, [], court)
+            elif anchor is None:
                 try:
-                    preview_kwargs = dict(scene_id=int(data.get("scene_id", 1)), config=config,
-                                          table=_safe_table(data.get("table")))
+                    preview_kwargs = dict(scene_id=scene_id, config=config, table=safe_table)
                     if table_polygon is not None:
                         preview_kwargs["table_polygon"] = table_polygon
                     if net_polygon is not None:
@@ -297,18 +449,32 @@ class MTTWeb:
                         preview_kwargs["crop_rect"] = tuple(map(int, crop_rect))
                     try:
                         anchor = preview_players(path, frame_index, **preview_kwargs)
+                        used_local_crop = crop_rect is not None
                     except TypeError as exc:
                         if not any(key in str(exc) for key in ("table_polygon", "net_polygon", "crop_rect")):
                             raise
                         for key in ("table_polygon", "net_polygon", "crop_rect"):
                             preview_kwargs.pop(key, None)
                         anchor = preview_players(path, frame_index, **preview_kwargs)
+                        used_local_crop = False
                     court = anchor.court
                 except Exception as exc:
                     notice = str(exc)
+                    if court is None:
+                        try:
+                            court = local_court.detect_court(
+                                path, table=safe_table, court_roi=config.court_roi,
+                                anchor_frame=frame_index,
+                                crop_rect=tuple(map(int, crop_rect)) if crop_rect is not None else None,
+                                table_polygon=table_polygon, net_polygon=net_polygon,
+                            )
+                            used_local_crop = crop_rect is not None
+                        except Exception:
+                            court = None
                     image = read_frame_at(path, frame_index=frame_index)
                     from ..models import PreviewAnchor
-                    anchor = PreviewAnchor(frame_index, int(data.get("scene_id", 1)), image, [], court)
+                    anchor = PreviewAnchor(frame_index, scene_id, image, [], court)
+
             image = anchor.image
             ok, encoded = cv2.imencode(".jpg", image)
             if not ok:
@@ -327,17 +493,37 @@ class MTTWeb:
                     else "本地自动识别" if src in ("auto", "local")
                     else "本地回退"
                 )
-                posts = court_data.get("net_posts") or []
-                court_data["net_line"] = posts if len(posts) == 2 else None
+                _ensure_court_polygons(court_data)
             players = []
-            for number, box in getattr(anchor, "boxes", {}).items():
-                players.append({"player_id": number, "bbox": list(map(float, box)),
-                                "handedness": getattr(anchor, "handedness", {}).get(number, "right"),
-                                "clothing_locked": number in getattr(anchor, "clothing", {})})
-            if not data.get("use_api_calibration"):
+            if scope != "court":
+                for number, box in getattr(anchor, "boxes", {}).items():
+                    players.append({"player_id": number, "bbox": list(map(float, box)),
+                                    "handedness": getattr(anchor, "handedness", {}).get(number, "right"),
+                                    "clothing_locked": number in getattr(anchor, "clothing", {})})
+            if used_local_crop:
                 _uncrop_court_and_players(court_data, players, crop_rect, info.width, info.height)
+            if scope == "players" and court_data is not None:
+                if table_polygon is not None:
+                    pts = [[float(x), float(y)] for x, y in table_polygon]
+                    court_data["table_polygon"] = pts
+                    xs = [p[0] for p in pts]
+                    ys = [p[1] for p in pts]
+                    court_data["table_bbox"] = [min(xs), min(ys), max(xs), max(ys)]
+                    court_data["source"] = "manual"
+                    court_data["source_label"] = "手动校正"
+                if net_polygon is not None:
+                    npts = [[float(x), float(y)] for x, y in net_polygon]
+                    court_data["net_polygon"] = npts
+                    court_data["net_posts"] = [list(npts[0]), list(npts[1])]
+                    court_data["net_line"] = [list(npts[0]), list(npts[1])]
+                    court_data["net_x"] = 0.5 * (npts[0][0] + npts[1][0])
+                    court_data["net_top_y"] = 0.5 * (npts[0][1] + npts[1][1])
+                    court_data["table_y"] = 0.5 * (npts[2][1] + npts[3][1])
+                    court_data["source"] = "manual"
+                    court_data["source_label"] = "手动校正"
+                _ensure_court_polygons(court_data)
             return JSONResponse({"frame_index": frame_index, "time_sec": frame_index / info.fps,
-                                 "width": info.width, "height": info.height,
+                                 "width": info.width, "height": info.height, "scope": scope,
                                  "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None,
                                  "preview_image_url": f"/api/previews/{name}", "court": court_data,
                                  "players": players, "notice": notice})
@@ -386,6 +572,7 @@ class MTTWeb:
                     anchor = preview_players(path, frame_index, **kwargs)
                 court = getattr(anchor, "court", None)
                 court_dict = dataclass_to_dict(court) if court is not None else None
+                _ensure_court_polygons(court_dict)
                 frame_players = [{"player_id": number, "bbox": list(map(float, box)),
                                   "handedness": getattr(anchor, "handedness", {}).get(number, "right")}
                                  for number, box in getattr(anchor, "boxes", {}).items()]

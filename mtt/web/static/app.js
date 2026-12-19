@@ -72,6 +72,11 @@
     trunk_lean: { label: '躯干前倾角', unit: '°', tableCol: '躯干前倾角°' },
   };
 
+  const TABLE_CORNER_SHORT = ['1 左远', '2 右远', '3 右近', '4 左近'];
+  const TABLE_CORNER_FULL = ['左远角（左上）', '右远角（右上）', '右近角（右下）', '左近角（左下）'];
+  const NET_CORNER_SHORT = ['1 网顶左', '2 网顶右', '3 网底右', '4 网底左'];
+  const NET_CORNER_FULL = ['网顶左（远端）', '网顶右（近端）', '网底右（近端）', '网底左（远端）'];
+
   const state = {
     activeView: 'clip',
     gpu: null,
@@ -95,6 +100,8 @@
     // 台网标定与锁人
     previewData: null,
     previewFrameIndex: null,
+    previewLoading: false,
+    previewRequestSeq: 0,
     selectedPlayerIds: new Set(),
     canvasTool: 'select', // select | table4 | net4 | crop | roi | net
     manualCourtRoi: null, // [x1, y1, x2, y2]
@@ -106,6 +113,10 @@
     calibrationKeyframes: [],
     activeKeyframeIndex: null,
     drawingSession: null,
+    hoverPoint: null,
+    remarkBackup: null,
+    lastEditedPolygon: null,
+    suppressNextSvgClick: false,
 
     // 配置选项
     computeMode: 'hybrid',
@@ -157,8 +168,10 @@
       'viewportStage', 'sourceVideo', 'calibrationSvg', 'viewportEmpty',
       'viewportHudTop', 'hudFilename', 'hudResolution', 'hudFps', 'hudFrames',
       'hudDuration', 'viewportModeHint',
-      'detectPreviewBtn', 'apiCalibrateBtn', 'canvasToolMode', 'clearManualCalBtn',
-      'cropPresets', 'cropFocusToggle', 'undoCalibrationPointBtn',
+      'detectPreviewBtn', 'apiCalibrateBtn',
+      'btnRemarkTable', 'btnClearTable', 'btnRemarkNet', 'btnClearNet',
+      'btnRedetectPlayers', 'btnCropTool', 'btnClearCrop',
+      'clearManualCalBtn', 'cropPresets', 'cropFocusToggle', 'undoCalibrationPointBtn',
       'saveKeyframeBtn', 'autoKeyframesBtn', 'calibrationKeyframeRail',
       'playerLockPills', 'calibrationMetaText',
 
@@ -528,6 +541,7 @@
   }
 
   function loadPrimaryVideo(meta) {
+    invalidatePendingPreview();
     state.video = meta;
     state.trimStart = 0;
     state.trimEnd = Number(meta.duration_sec) || 0;
@@ -536,6 +550,7 @@
     state.selectedRallyIds.clear();
     state.previewData = null;
     state.previewFrameIndex = null;
+    state.previewLoading = false;
     state.selectedPlayerIds.clear();
     state.manualCourtRoi = null;
     state.manualTable = { net_x: null, net_top_y: null, table_y: null };
@@ -545,6 +560,11 @@
     state.cropFocus = false;
     state.calibrationKeyframes = [];
     state.activeKeyframeIndex = null;
+    state.drawingSession = null;
+    state.hoverPoint = null;
+    state.remarkBackup = null;
+    state.lastEditedPolygon = null;
+    state.suppressNextSvgClick = false;
 
     // 绑定 Range 视频流
     dom.sourceVideo.src = meta.stream_url;
@@ -573,23 +593,26 @@
     dom.playerLockPills.innerHTML = '';
     dom.cropFocusToggle.checked = false;
     dom.cropPresets.hidden = true;
+    dom.viewportStage.classList.remove('crop-focus');
     renderKeyframes();
-    dom.calibrationMetaText.textContent = '已载入原片，可点击识别当前帧台网与球员';
+    dom.calibrationMetaText.textContent = '已载入原片，可点击「自动识别当前帧」或单独标定台网';
     dom.islandIdleStatus.textContent = `${meta.filename || '已载入'} · ${Number(meta.fps).toFixed(0)} FPS`;
 
+    setCanvasTool('select');
     updateActionButtonsState();
     updateTrimUI();
-    renderCalibrationSvg();
     showToast(`已载入原片：${meta.filename}`, 'success');
   }
 
   function updateActionButtonsState() {
     const hasVideo = Boolean(state.video);
     const busy = Boolean(state.activeJobId);
+    const previewBusy = busy || state.previewLoading;
 
     const videoControls = [
-      dom.detectPreviewBtn, dom.apiCalibrateBtn, dom.clearManualCalBtn,
-      dom.undoCalibrationPointBtn, dom.saveKeyframeBtn, dom.autoKeyframesBtn,
+      dom.detectPreviewBtn, dom.apiCalibrateBtn, dom.btnRedetectPlayers,
+      dom.btnRemarkTable, dom.btnRemarkNet, dom.btnCropTool,
+      dom.saveKeyframeBtn, dom.autoKeyframesBtn,
       dom.btnStepBackSec, dom.btnStepBackFrame, dom.btnPlayToggle,
       dom.btnStepFwdFrame, dom.btnStepFwdSec,
       dom.btnSetIn, dom.btnSetOut, dom.btnPreviewRange, dom.btnResetRange,
@@ -597,8 +620,50 @@
     ];
     videoControls.forEach((el) => {
       if (!el) return;
-      el.disabled = !hasVideo || (busy && (el === dom.btnQuickScan || el === dom.detectPreviewBtn || el === dom.apiCalibrateBtn));
+      const isAsyncTrigger = (
+        el === dom.btnQuickScan ||
+        el === dom.detectPreviewBtn ||
+        el === dom.apiCalibrateBtn ||
+        el === dom.btnRedetectPlayers
+      );
+      const isCalMutator = (
+        el === dom.btnRemarkTable ||
+        el === dom.btnRemarkNet ||
+        el === dom.btnCropTool
+      );
+      el.disabled = !hasVideo || (isAsyncTrigger && previewBusy) || (isCalMutator && state.previewLoading);
     });
+
+    const court = state.previewData && state.previewData.court ? state.previewData.court : null;
+    const hasTableData = (
+      state.tablePolygon.length > 0 ||
+      Boolean(state.manualCourtRoi) ||
+      Boolean(court && (
+        (Array.isArray(court.table_polygon) && court.table_polygon.length >= 3) ||
+        (Array.isArray(court.table_bbox) && court.table_bbox.length === 4)
+      ))
+    );
+    const hasNetData = (
+      state.netPolygon.length > 0 ||
+      state.manualTable.net_x != null ||
+      Boolean(court && (
+        (Array.isArray(court.net_polygon) && court.net_polygon.length >= 3) ||
+        (Array.isArray(court.net_line) && court.net_line.length === 2) ||
+        court.net_x != null
+      ))
+    );
+    const hasCropData = Boolean(state.cropRect);
+    const canUndoPoint = (
+      (state.canvasTool === 'table4' && state.tablePolygon.length > 0) ||
+      (state.canvasTool === 'net4' && state.netPolygon.length > 0) ||
+      (state.canvasTool === 'select' && (state.tablePolygon.length > 0 || state.netPolygon.length > 0))
+    );
+
+    if (dom.btnClearTable) dom.btnClearTable.disabled = !hasVideo || state.previewLoading || !hasTableData;
+    if (dom.btnClearNet) dom.btnClearNet.disabled = !hasVideo || state.previewLoading || !hasNetData;
+    if (dom.btnClearCrop) dom.btnClearCrop.disabled = !hasVideo || state.previewLoading || !hasCropData;
+    if (dom.undoCalibrationPointBtn) dom.undoCalibrationPointBtn.disabled = !hasVideo || state.previewLoading || !canUndoPoint;
+    if (dom.clearManualCalBtn) dom.clearManualCalBtn.disabled = !hasVideo || state.previewLoading || !(hasTableData || hasNetData || hasCropData);
 
     // 无多模态能力时强制禁用画布上的「API 标定当前帧」按钮，杜绝误触报错
     if (dom.apiCalibrateBtn) {
@@ -606,7 +671,7 @@
         dom.apiCalibrateBtn.disabled = true;
         dom.apiCalibrateBtn.title = '当前所选模型仅支持纯文本，无法进行看图标定；请切换支持多模态视觉的模型';
       } else {
-        dom.apiCalibrateBtn.title = '使用当前多模态视觉模型自动标定球桌与球员';
+        dom.apiCalibrateBtn.title = '使用当前多模态视觉模型自动标定球桌、球网与球员';
       }
     }
 
@@ -866,6 +931,17 @@
       const tag = (document.activeElement && document.activeElement.tagName) || '';
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
 
+      if (e.code === 'Escape' && state.canvasTool !== 'select') {
+        e.preventDefault();
+        cancelActiveCalibrationTool();
+        return;
+      }
+      if (e.code === 'Backspace' && (state.canvasTool === 'table4' || state.canvasTool === 'net4')) {
+        e.preventDefault();
+        undoLastCalibrationPoint();
+        return;
+      }
+
       if (e.code === 'Space') {
         e.preventDefault();
         dom.btnPlayToggle.click();
@@ -936,17 +1012,9 @@
     return [x, y];
   }
 
-  function setCanvasTool(tool) {
-    state.canvasTool = tool;
-    dom.canvasToolMode.querySelectorAll('.mini-seg').forEach((b) => {
-      b.classList.toggle('active', b.dataset.tool === tool);
-    });
-
-    dom.calibrationSvg.classList.toggle('interactive', tool !== 'select');
-    dom.calibrationSvg.classList.toggle('mode-roi', tool === 'roi');
-    dom.calibrationSvg.classList.toggle('mode-net', tool === 'net');
-    dom.calibrationSvg.classList.toggle('mode-crop', tool === 'crop');
-    dom.cropPresets.hidden = tool !== 'crop';
+  function updateModeHint() {
+    const tool = state.canvasTool;
+    dom.viewportModeHint.dataset.mode = tool;
 
     if (tool === 'roi') {
       dom.viewportModeHint.hidden = false;
@@ -956,28 +1024,53 @@
       dom.viewportModeHint.textContent = '标定球网模式：点击设定网顶，或从网顶竖直拖到台面同步标定网高与台面';
     } else if (tool === 'table4') {
       dom.viewportModeHint.hidden = false;
-      const tableNames = ['左远角（左上）', '右远角（右上）', '右近角（右下）', '左近角（左下）'];
-      dom.viewportModeHint.textContent = `四点标球台：第 ${Math.min(4, state.tablePolygon.length + 1)}/4 点：${tableNames[Math.min(3, state.tablePolygon.length)]}`;
+      const idx = Math.min(3, state.tablePolygon.length);
+      dom.viewportModeHint.textContent = `重标球桌：第 ${idx + 1}/4 点 · ${TABLE_CORNER_FULL[idx]}（按住拖动微调 · 右键 / Backspace 撤销 · Esc 退出）`;
     } else if (tool === 'net4') {
       dom.viewportModeHint.hidden = false;
-      const netNames = ['网顶左（远端）', '网顶右（近端）', '网底右（近端）', '网底左（远端）'];
-      dom.viewportModeHint.textContent = `四点标球网：第 ${Math.min(4, state.netPolygon.length + 1)}/4 点：${netNames[Math.min(3, state.netPolygon.length)]}`;
+      const idx = Math.min(3, state.netPolygon.length);
+      dom.viewportModeHint.textContent = `重标球网：第 ${idx + 1}/4 点 · ${NET_CORNER_FULL[idx]}（按住拖动微调 · 右键 / Backspace 撤销 · Esc 退出）`;
     } else if (tool === 'crop') {
       dom.viewportModeHint.hidden = false;
-      dom.viewportModeHint.textContent = '裁剪画布：拖出范围，可拖拽四角手柄调整，发送原片像素坐标';
+      dom.viewportModeHint.textContent = '裁剪画布：拖出范围，可拖拽四角手柄或框内移动（Esc 退出）';
     } else {
       dom.viewportModeHint.hidden = true;
     }
+  }
+
+  function setCanvasTool(tool) {
+    state.canvasTool = tool;
+    if (tool !== 'table4' && tool !== 'net4') {
+      state.hoverPoint = null;
+    }
+    [dom.btnRemarkTable, dom.btnRemarkNet, dom.btnCropTool].forEach((btn) => {
+      if (!btn) return;
+      btn.classList.toggle('active', btn.dataset.tool === tool);
+    });
+
+    dom.calibrationSvg.classList.toggle('interactive', tool !== 'select');
+    dom.calibrationSvg.classList.toggle('mode-table4', tool === 'table4');
+    dom.calibrationSvg.classList.toggle('mode-net4', tool === 'net4');
+    dom.calibrationSvg.classList.toggle('mode-roi', tool === 'roi');
+    dom.calibrationSvg.classList.toggle('mode-net', tool === 'net');
+    dom.calibrationSvg.classList.toggle('mode-crop', tool === 'crop');
+    dom.cropPresets.hidden = tool !== 'crop';
+
+    updateModeHint();
+    updateActionButtonsState();
     renderCalibrationSvg();
   }
 
-  function renderCalibrationSvg() {
+  function renderCalibrationSvg(options = {}) {
+    const { skipBounds = false, skipMeta = false } = options;
     const svg = dom.calibrationSvg;
     if (!state.video) {
       svg.innerHTML = '';
       return;
     }
-    syncSvgOverlayBounds();
+    if (!skipBounds) {
+      syncSvgOverlayBounds();
+    }
     const vw = Number(state.video.width) || 1920;
     const vh = Number(state.video.height) || 1080;
     const scaleFactor = Math.max(1, vw / 960);
@@ -988,74 +1081,82 @@
 
     const parts = [];
 
-    // 1. 识别到的球台与球网
-    const court = state.previewData && state.previewData.court ? state.previewData.court : null;
-    if (court) {
-      if (Array.isArray(court.table_polygon) && court.table_polygon.length >= 3) {
-        const pts = court.table_polygon.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
-        parts.push(`<polygon points="${pts}" fill="rgba(16,185,129,0.12)" stroke="#10B981" stroke-width="${sw}" />`);
-      } else if (Array.isArray(court.table_bbox) && court.table_bbox.length === 4) {
-        const [x1, y1, x2, y2] = court.table_bbox;
-        parts.push(`<rect x="${x1}" y="${y1}" width="${Math.max(1, x2 - x1)}" height="${Math.max(1, y2 - y1)}" fill="rgba(16,185,129,0.12)" stroke="#10B981" stroke-width="${sw}" stroke-dasharray="${8 * scaleFactor},${5 * scaleFactor}" />`);
-      }
+    const tableDraft = state.drawingSession && state.drawingSession.kind === 'table4'
+      ? state.drawingSession.points
+      : null;
+    const netDraft = state.drawingSession && state.drawingSession.kind === 'net4'
+      ? state.drawingSession.points
+      : null;
+    const tablePts = tableDraft || state.tablePolygon;
+    const netPts = netDraft || state.netPolygon;
+    const hasEditableTable = tablePts.length > 0 || state.canvasTool === 'table4';
+    const hasEditableNet = netPts.length > 0 || state.canvasTool === 'net4';
 
-      if (Array.isArray(court.net_polygon) && court.net_polygon.length >= 3) {
-        const pts = court.net_polygon.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
-        parts.push(`<polygon points="${pts}" fill="rgba(34,211,238,0.16)" stroke="#22D3EE" stroke-width="${sw}" />`);
-      }
-
-      if (Array.isArray(court.net_line) && court.net_line.length === 2) {
-        const [[nx1, ny1], [nx2, ny2]] = court.net_line;
-        parts.push(`<line x1="${nx1}" y1="${ny1}" x2="${nx2}" y2="${ny2}" stroke="#22D3EE" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" />`);
-        parts.push(`<circle cx="${nx1}" cy="${ny1}" r="${4.5 * scaleFactor}" fill="#22D3EE" />`);
-      } else if (court.net_x != null) {
-        const nyTop = court.net_top_y != null ? court.net_top_y : (court.table_y != null ? court.table_y - vh * 0.08 : vh * 0.45);
-        const nyBot = court.table_y != null ? court.table_y : nyTop + vh * 0.12;
-        parts.push(`<line x1="${court.net_x}" y1="${nyTop}" x2="${court.net_x}" y2="${nyBot}" stroke="#22D3EE" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" />`);
-      }
-    }
-
-    // 1b. 手动有序四点台面与球网
-    const drawPolygon = (points, color, fill, name) => {
-      if (!Array.isArray(points) || points.length === 0) return;
-      const pts = points.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
-      if (points.length >= 3) {
-        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${color}" stroke-width="${(2.8 * scaleFactor).toFixed(2)}" ${points.length < 4 ? 'stroke-dasharray="8,5"' : ''} />`);
-      } else if (points.length === 2) {
-        parts.push(`<line x1="${points[0][0]}" y1="${points[0][1]}" x2="${points[1][0]}" y2="${points[1][1]}" stroke="${color}" stroke-width="${(2.8 * scaleFactor).toFixed(2)}" />`);
-      }
-      points.forEach((p, i) => {
-        parts.push(`<g class="manual-point-handle" data-polygon="${name}" data-index="${i}"><circle cx="${p[0]}" cy="${p[1]}" r="${7 * scaleFactor}" fill="${color}" stroke="#071014" stroke-width="${1.5 * scaleFactor}" /><text x="${p[0]}" y="${p[1] + fontSize * 0.35}" text-anchor="middle" fill="#071014" font-size="${fontSize}" font-weight="700">${i + 1}</text></g>`);
-      });
-    };
-    drawPolygon(state.tablePolygon, '#10B981', 'rgba(16,185,129,0.2)', 'table');
-    drawPolygon(state.netPolygon, '#22D3EE', 'rgba(34,211,238,0.22)', 'net');
-
-    const activeDraft = state.drawingSession && state.drawingSession.kind === 'table4'
-      ? state.drawingSession.points : (state.drawingSession && state.drawingSession.kind === 'net4' ? state.drawingSession.points : null);
-    if (activeDraft) {
-      drawPolygon(activeDraft, state.drawingSession.kind === 'table4' ? '#10B981' : '#22D3EE', state.drawingSession.kind === 'table4' ? 'rgba(16,185,129,0.12)' : 'rgba(34,211,238,0.12)', state.drawingSession.kind === 'table4' ? 'table' : 'net');
-    }
-
-    if (state.cropRect) {
-      const [cx1, cy1, cx2, cy2] = state.cropRect;
+    // 1. 裁剪画布遮罩与辅助线（四角手柄置顶绘制于第 5 层）
+    const activeCropRect = state.drawingSession && state.drawingSession.kind === 'crop'
+      ? state.drawingSession.rect
+      : state.cropRect;
+    if (activeCropRect) {
+      const [cx1, cy1, cx2, cy2] = activeCropRect;
       const rw = Math.max(1, cx2 - cx1);
       const rh = Math.max(1, cy2 - cy1);
       const cropPct = Math.round((1 - (rw * rh) / Math.max(1, vw * vh)) * 100);
+      const rectFill = state.canvasTool === 'crop' ? 'rgba(245,158,11,0.01)' : 'none';
       parts.push(`<path class="crop-shade" d="M0 0H${vw}V${vh}H0Z M${cx1} ${cy1}H${cx2}V${cy2}H${cx1}Z" fill="rgba(3,7,18,0.56)" fill-rule="evenodd" />`);
-      parts.push(`<rect class="crop-rect" x="${cx1}" y="${cy1}" width="${rw}" height="${rh}" fill="none" stroke="#F59E0B" stroke-width="${(2.4 * scaleFactor).toFixed(2)}" />`);
+      parts.push(`<rect class="crop-rect" x="${cx1}" y="${cy1}" width="${rw}" height="${rh}" fill="${rectFill}" stroke="#F59E0B" stroke-width="${(2.4 * scaleFactor).toFixed(2)}" />`);
       for (let i = 1; i < 3; i += 1) {
-        parts.push(`<line x1="${cx1 + rw * i / 3}" y1="${cy1}" x2="${cx1 + rw * i / 3}" y2="${cy2}" stroke="rgba(253,230,138,0.42)" stroke-width="${scaleFactor}" />`);
-        parts.push(`<line x1="${cx1}" y1="${cy1 + rh * i / 3}" x2="${cx2}" y2="${cy1 + rh * i / 3}" stroke="rgba(253,230,138,0.42)" stroke-width="${scaleFactor}" />`);
+        parts.push(`<line x1="${cx1 + rw * i / 3}" y1="${cy1}" x2="${cx1 + rw * i / 3}" y2="${cy2}" stroke="rgba(253,230,138,0.38)" stroke-width="${scaleFactor}" />`);
+        parts.push(`<line x1="${cx1}" y1="${cy1 + rh * i / 3}" x2="${cx2}" y2="${cy1 + rh * i / 3}" stroke="rgba(253,230,138,0.38)" stroke-width="${scaleFactor}" />`);
       }
-      [[cx1, cy1], [cx2, cy1], [cx2, cy2], [cx1, cy2]].forEach((p, i) => {
-        parts.push(`<circle class="crop-handle" data-crop-handle="${i}" cx="${p[0]}" cy="${p[1]}" r="${7 * scaleFactor}" fill="#F59E0B" stroke="#071014" stroke-width="${1.5 * scaleFactor}" />`);
-      });
       parts.push(`<rect x="${cx1}" y="${Math.max(0, cy1 - badgeH)}" width="${Math.round(220 * scaleFactor)}" height="${badgeH}" rx="${4 * scaleFactor}" fill="rgba(6,8,11,0.92)" stroke="#F59E0B" stroke-width="${scaleFactor}" />`);
       parts.push(`<text x="${cx1 + padX}" y="${Math.max(badgeH * 0.72, cy1 - badgeH * 0.28)}" fill="#FDE68A" font-size="${fontSize}" font-family="JetBrains Mono, Consolas, monospace">${Math.floor(rw / 2) * 2} × ${Math.floor(rh / 2) * 2} · 裁去 ${cropPct}%</text>`);
     }
 
-    // 2. 手动框选的球台 ROI（琥珀虚线）
+    // 2. 识别到的球台与球网兜底展示（已有四点可编辑多边形或正在重标时绝不重复绘制，杜绝双线重影）
+    const court = state.previewData && state.previewData.court ? state.previewData.court : null;
+    if (court) {
+      if (!hasEditableTable) {
+        if (Array.isArray(court.table_polygon) && court.table_polygon.length >= 3) {
+          const pts = court.table_polygon.map((p) => `${Number(p[0]).toFixed(1)},${Number(p[1]).toFixed(1)}`).join(' ');
+          parts.push(`<polygon points="${pts}" fill="rgba(16,185,129,0.12)" stroke="#10B981" stroke-width="${sw}" />`);
+        } else if (Array.isArray(court.table_bbox) && court.table_bbox.length === 4) {
+          const [x1, y1, x2, y2] = court.table_bbox;
+          parts.push(`<rect x="${x1}" y="${y1}" width="${Math.max(1, x2 - x1)}" height="${Math.max(1, y2 - y1)}" fill="rgba(16,185,129,0.12)" stroke="#10B981" stroke-width="${sw}" stroke-dasharray="${8 * scaleFactor},${5 * scaleFactor}" />`);
+        }
+      }
+
+      if (!hasEditableNet) {
+        if (Array.isArray(court.net_polygon) && court.net_polygon.length >= 3) {
+          const pts = court.net_polygon.map((p) => `${Number(p[0]).toFixed(1)},${Number(p[1]).toFixed(1)}`).join(' ');
+          parts.push(`<polygon points="${pts}" fill="rgba(34,211,238,0.16)" stroke="#22D3EE" stroke-width="${sw}" />`);
+        } else if (Array.isArray(court.net_line) && court.net_line.length === 2) {
+          const [[nx1, ny1], [nx2, ny2]] = court.net_line;
+          parts.push(`<line x1="${nx1}" y1="${ny1}" x2="${nx2}" y2="${ny2}" stroke="#22D3EE" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" />`);
+          parts.push(`<circle cx="${nx1}" cy="${ny1}" r="${4.5 * scaleFactor}" fill="#22D3EE" />`);
+        } else if (court.net_x != null) {
+          const nyTop = court.net_top_y != null ? court.net_top_y : (court.table_y != null ? court.table_y - vh * 0.08 : vh * 0.45);
+          const nyBot = court.table_y != null ? court.table_y : nyTop + vh * 0.12;
+          parts.push(`<line x1="${court.net_x}" y1="${nyTop}" x2="${court.net_x}" y2="${nyBot}" stroke="#22D3EE" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" />`);
+        }
+      }
+    }
+
+    // 3. 可拖拽有序四点球台与球网多边形主体（手柄绘制于球员框之上，确保角点随时可拖）
+    const drawPolygonShape = (points, color, fill) => {
+      if (!Array.isArray(points) || points.length < 2) return;
+      const pts = points.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+      if (points.length >= 4) {
+        parts.push(`<polygon points="${pts}" fill="${fill}" stroke="${color}" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" />`);
+      } else if (points.length === 3) {
+        parts.push(`<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round" />`);
+      } else {
+        parts.push(`<line x1="${points[0][0]}" y1="${points[0][1]}" x2="${points[1][0]}" y2="${points[1][1]}" stroke="${color}" stroke-width="${(2.6 * scaleFactor).toFixed(2)}" stroke-linecap="round" />`);
+      }
+    };
+    drawPolygonShape(tablePts, '#10B981', 'rgba(16,185,129,0.18)');
+    drawPolygonShape(netPts, '#22D3EE', 'rgba(34,211,238,0.20)');
+
+    // 兼容旧版手动球台 ROI 与旧版单线球网
     const activeRoi = state.drawingSession && state.drawingSession.kind === 'roi'
       ? state.drawingSession.rect
       : state.manualCourtRoi;
@@ -1068,17 +1169,16 @@
       parts.push(`<text x="${x1 + padX}" y="${Math.max(badgeH * 0.72, y1 - badgeH * 0.28)}" fill="#FCD34D" font-size="${fontSize}" font-family="JetBrains Mono, Consolas, monospace">手动球台 ROI</text>`);
     }
 
-    // 3. 手动标定的球网（亮青锚点）
-    const netDraft = state.drawingSession && state.drawingSession.kind === 'net'
+    const legacyNetDraft = state.drawingSession && state.drawingSession.kind === 'net'
       ? state.drawingSession.table
       : state.manualTable;
-    if (netDraft && netDraft.net_x != null) {
-      const nx = netDraft.net_x;
-      const nyTop = netDraft.net_top_y != null ? netDraft.net_top_y : vh * 0.48;
-      const nyBot = netDraft.table_y != null ? netDraft.table_y : Math.min(vh, nyTop + vh * 0.14);
+    if (legacyNetDraft && legacyNetDraft.net_x != null) {
+      const nx = legacyNetDraft.net_x;
+      const nyTop = legacyNetDraft.net_top_y != null ? legacyNetDraft.net_top_y : vh * 0.48;
+      const nyBot = legacyNetDraft.table_y != null ? legacyNetDraft.table_y : Math.min(vh, nyTop + vh * 0.14);
       parts.push(`<line x1="${nx}" y1="${nyTop}" x2="${nx}" y2="${nyBot}" stroke="#F59E0B" stroke-width="${(3 * scaleFactor).toFixed(2)}" />`);
       parts.push(`<circle cx="${nx}" cy="${nyTop}" r="${5.5 * scaleFactor}" fill="#F59E0B" stroke="#06080B" stroke-width="${1.5 * scaleFactor}" />`);
-      if (netDraft.table_y != null) {
+      if (legacyNetDraft.table_y != null) {
         parts.push(`<line x1="${Math.max(0, nx - 60 * scaleFactor)}" y1="${nyBot}" x2="${Math.min(vw, nx + 60 * scaleFactor)}" y2="${nyBot}" stroke="#F59E0B" stroke-width="${(1.8 * scaleFactor).toFixed(2)}" stroke-dasharray="${5 * scaleFactor},${4 * scaleFactor}" />`);
       }
     }
@@ -1109,9 +1209,97 @@
       `);
     });
 
+    // 5. 顶层可拖拽角点手柄（球桌 4 点 + 球网 4 点 + 裁剪四角）
+    if (activeCropRect) {
+      const [cx1, cy1, cx2, cy2] = activeCropRect;
+      [[cx1, cy1], [cx2, cy1], [cx2, cy2], [cx1, cy2]].forEach((p, i) => {
+        parts.push(`<circle class="crop-handle" data-crop-handle="${i}" cx="${p[0]}" cy="${p[1]}" r="${7.5 * scaleFactor}" fill="#F59E0B" stroke="#071014" stroke-width="${1.6 * scaleFactor}" />`);
+      });
+    }
+
+    const drawPolygonHandles = (points, color, name) => {
+      if (!Array.isArray(points) || points.length === 0) return;
+      points.forEach((p, i) => {
+        parts.push(`
+          <g class="manual-point-handle" data-polygon="${name}" data-index="${i}">
+            <circle cx="${p[0]}" cy="${p[1]}" r="${13 * scaleFactor}" fill="transparent" />
+            <circle class="handle-vis" cx="${p[0]}" cy="${p[1]}" r="${7.5 * scaleFactor}" fill="${color}" stroke="#071014" stroke-width="${1.6 * scaleFactor}" />
+            <text x="${p[0]}" y="${p[1] + fontSize * 0.34}" text-anchor="middle" fill="#071014" font-size="${Math.round(11.5 * scaleFactor)}" font-weight="700" pointer-events="none">${i + 1}</text>
+          </g>
+        `);
+      });
+    };
+    drawPolygonHandles(tablePts, '#10B981', 'table');
+    drawPolygonHandles(netPts, '#22D3EE', 'net');
+
+    // 6. 四点连续点选实时橡皮筋预览虚线、半透明预览面与跟随序号徽章
+    if (state.canvasTool === 'table4' || state.canvasTool === 'net4') {
+      const isTable = state.canvasTool === 'table4';
+      const strokeCol = isTable ? '#34D399' : '#67E8F9';
+      const previewFill = isTable ? 'rgba(16,185,129,0.14)' : 'rgba(34,211,238,0.16)';
+      const lightFill = isTable ? 'rgba(16,185,129,0.08)' : 'rgba(34,211,238,0.09)';
+      const shortLabels = isTable ? TABLE_CORNER_SHORT : NET_CORNER_SHORT;
+      const currentPts = isTable ? tablePts : netPts;
+      const isPlacingNow = Boolean(state.drawingSession && state.drawingSession.kind === state.canvasTool);
+
+      const drawCursorBadge = (anchorX, anchorY, text) => {
+        const bW = Math.round((text.length * 10.5 + 18) * scaleFactor);
+        const bH = Math.round(22 * scaleFactor);
+        let bx = anchorX + 14 * scaleFactor;
+        let by = anchorY - bH - 8 * scaleFactor;
+        if (bx + bW > vw - 6 * scaleFactor) bx = anchorX - bW - 14 * scaleFactor;
+        if (by < 6 * scaleFactor) by = anchorY + 14 * scaleFactor;
+        bx = clamp(bx, 4 * scaleFactor, Math.max(4 * scaleFactor, vw - bW - 4 * scaleFactor));
+        by = clamp(by, 4 * scaleFactor, Math.max(4 * scaleFactor, vh - bH - 4 * scaleFactor));
+        return `
+          <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bW}" height="${bH}" rx="${bH / 2}"
+            fill="rgba(6,8,11,0.92)" stroke="${strokeCol}" stroke-width="${(1.3 * scaleFactor).toFixed(2)}" />
+          <text x="${(bx + bW / 2).toFixed(1)}" y="${(by + bH * 0.69).toFixed(1)}" text-anchor="middle"
+            fill="${strokeCol}" font-size="${Math.round(12 * scaleFactor)}" font-weight="600"
+            font-family="JetBrains Mono, Consolas, sans-serif">${escapeHtml(text)}</text>
+        `;
+      };
+
+      const rbParts = [];
+      if (!isPlacingNow && state.hoverPoint && currentPts.length < 4) {
+        const [hx, hy] = state.hoverPoint;
+        const n = currentPts.length;
+        const dash = `${7 * scaleFactor},${5 * scaleFactor}`;
+
+        if (n === 3) {
+          const quadPts = [...currentPts, [hx, hy]].map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+          rbParts.push(`<polygon points="${quadPts}" fill="${previewFill}" stroke="none" />`);
+          rbParts.push(`<line x1="${currentPts[2][0].toFixed(1)}" y1="${currentPts[2][1].toFixed(1)}" x2="${hx.toFixed(1)}" y2="${hy.toFixed(1)}" stroke="${strokeCol}" stroke-width="${(2.2 * scaleFactor).toFixed(2)}" stroke-dasharray="${dash}" />`);
+          rbParts.push(`<line x1="${hx.toFixed(1)}" y1="${hy.toFixed(1)}" x2="${currentPts[0][0].toFixed(1)}" y2="${currentPts[0][1].toFixed(1)}" stroke="${strokeCol}" stroke-width="${(2.0 * scaleFactor).toFixed(2)}" stroke-dasharray="${dash}" stroke-opacity="0.82" />`);
+        } else if (n === 2) {
+          const triPts = [...currentPts, [hx, hy]].map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+          rbParts.push(`<polygon points="${triPts}" fill="${lightFill}" stroke="none" />`);
+          rbParts.push(`<line x1="${currentPts[1][0].toFixed(1)}" y1="${currentPts[1][1].toFixed(1)}" x2="${hx.toFixed(1)}" y2="${hy.toFixed(1)}" stroke="${strokeCol}" stroke-width="${(2.2 * scaleFactor).toFixed(2)}" stroke-dasharray="${dash}" />`);
+          rbParts.push(`<line x1="${hx.toFixed(1)}" y1="${hy.toFixed(1)}" x2="${currentPts[0][0].toFixed(1)}" y2="${currentPts[0][1].toFixed(1)}" stroke="${strokeCol}" stroke-width="${(1.5 * scaleFactor).toFixed(2)}" stroke-dasharray="${dash}" stroke-opacity="0.42" />`);
+        } else if (n === 1) {
+          rbParts.push(`<line x1="${currentPts[0][0].toFixed(1)}" y1="${currentPts[0][1].toFixed(1)}" x2="${hx.toFixed(1)}" y2="${hy.toFixed(1)}" stroke="${strokeCol}" stroke-width="${(2.2 * scaleFactor).toFixed(2)}" stroke-dasharray="${dash}" />`);
+        }
+
+        // 光标落点准星环
+        rbParts.push(`<circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="${6.2 * scaleFactor}" fill="rgba(6,8,11,0.52)" stroke="${strokeCol}" stroke-width="${(1.8 * scaleFactor).toFixed(2)}" />`);
+        rbParts.push(`<circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="${2.0 * scaleFactor}" fill="${strokeCol}" />`);
+        rbParts.push(drawCursorBadge(hx, hy, shortLabels[n]));
+      } else if (isPlacingNow && currentPts.length >= 1) {
+        const idx = Math.min(3, currentPts.length - 1);
+        const [px, py] = currentPts[idx];
+        rbParts.push(drawCursorBadge(px, py, shortLabels[idx]));
+      }
+
+      if (rbParts.length) {
+        parts.push(`<g class="cal-rubber-band">${rbParts.join('')}</g>`);
+      }
+    }
+
     svg.innerHTML = parts.join('');
-    renderCalibrationMeta();
-    updateCropFocusVisual();
+    if (!skipMeta) {
+      renderCalibrationMeta();
+      updateCropFocusVisual();
+    }
   }
 
   function renderCalibrationMeta() {
@@ -1132,6 +1320,12 @@
       const conf = c.confidence != null ? `${Math.round(c.confidence * 100)}%` : '--';
       info.push(`${c.source_label || c.source || '已识别'} (${conf})`);
     }
+    if (state.tablePolygon.length > 0) {
+      info.push(`球桌 ${state.tablePolygon.length}/4`);
+    }
+    if (state.netPolygon.length > 0) {
+      info.push(`球网 ${state.netPolygon.length}/4`);
+    }
     if (state.manualCourtRoi) {
       info.push(`手动ROI [${state.manualCourtRoi.map((v) => Math.round(v)).join(',')}]`);
     }
@@ -1140,16 +1334,20 @@
       const ny = state.manualTable.net_top_y != null ? Math.round(state.manualTable.net_top_y) : '--';
       info.push(`手动球网 x=${nx} y=${ny}`);
     }
-    if (state.tablePolygon.length === 4) info.push('四点球台已标定');
-    if (state.netPolygon.length === 4) info.push('四点球网已标定');
-    if (state.cropRect) info.push(`裁剪 ${Math.round(state.cropRect[2] - state.cropRect[0])}×${Math.round(state.cropRect[3] - state.cropRect[1])}`);
+    if (state.cropRect) {
+      info.push(`裁剪 ${Math.round(state.cropRect[2] - state.cropRect[0])}×${Math.round(state.cropRect[3] - state.cropRect[1])}`);
+    }
     if (state.previewFrameIndex != null) {
       info.push(`锚定帧 F${state.previewFrameIndex}`);
+    }
+    if ((state.tablePolygon.length === 4 || state.netPolygon.length === 4) && state.canvasTool === 'select') {
+      info.push('可直接拖拽角点微调');
     }
     dom.calibrationMetaText.textContent = info.length ? info.join(' · ') : '尚未执行台网识别';
   }
 
   function togglePlayerLock(pid) {
+    invalidatePendingPreview();
     if (state.selectedPlayerIds.has(pid)) {
       state.selectedPlayerIds.delete(pid);
     } else {
@@ -1190,12 +1388,16 @@
   function restoreCalibrationKeyframe(index) {
     const item = state.calibrationKeyframes[index];
     if (!item) return;
+    invalidatePendingPreview();
+    state.remarkBackup = null;
+    state.drawingSession = null;
+    state.hoverPoint = null;
     state.activeKeyframeIndex = index;
     state.tablePolygon = Array.isArray(item.table_polygon) ? item.table_polygon.map((p) => p.slice()) : [];
     state.netPolygon = Array.isArray(item.net_polygon) ? item.net_polygon.map((p) => p.slice()) : [];
     state.selectedPlayerIds = new Set(item.selected_player_ids || []);
     if (dom.sourceVideo) seekSourceTo(item.time_sec);
-    renderCalibrationSvg();
+    setCanvasTool('select');
     renderKeyframes();
   }
 
@@ -1229,11 +1431,16 @@
 
   function applyCropPreset(preset) {
     if (!state.video) return;
+    invalidatePendingPreview();
     const w = Number(state.video.width) || 1920;
     const h = Number(state.video.height) || 1080;
     if (preset === 'reset') {
       state.cropRect = null;
+      state.cropFocus = false;
+      if (dom.cropFocusToggle) dom.cropFocusToggle.checked = false;
+      dom.viewportStage.classList.remove('crop-focus');
       renderCalibrationSvg();
+      updateActionButtonsState();
       return;
     }
     let ratio = null;
@@ -1249,6 +1456,7 @@
     state.cropRect = normalizeCropRectUi([x1, y1, x1 + cw, y1 + ch]);
     renderCalibrationSvg();
     updateCropFocusVisual();
+    updateActionButtonsState();
   }
 
   function updateCropFocusVisual() {
@@ -1273,12 +1481,264 @@
     });
   }
 
+  function invalidatePendingPreview() {
+    state.previewRequestSeq += 1;
+    if (state.previewLoading) {
+      state.previewLoading = false;
+      updateActionButtonsState();
+    }
+  }
+
+  function snapshotRemarkBackup(kind) {
+    const court = state.previewData && state.previewData.court ? state.previewData.court : null;
+    if (kind === 'table4') {
+      return {
+        kind: 'table4',
+        polygon: state.tablePolygon.map((p) => p.slice()),
+        manualCourtRoi: state.manualCourtRoi ? state.manualCourtRoi.slice() : null,
+        courtFields: court ? {
+          table_polygon: Array.isArray(court.table_polygon) ? court.table_polygon.map((p) => p.slice()) : null,
+          table_bbox: Array.isArray(court.table_bbox) ? court.table_bbox.slice() : null,
+        } : null,
+      };
+    }
+    return {
+      kind: 'net4',
+      polygon: state.netPolygon.map((p) => p.slice()),
+      manualTable: { ...state.manualTable },
+      courtFields: court ? {
+        net_polygon: Array.isArray(court.net_polygon) ? court.net_polygon.map((p) => p.slice()) : null,
+        net_line: Array.isArray(court.net_line) ? court.net_line.map((p) => p.slice()) : null,
+        net_posts: Array.isArray(court.net_posts) ? court.net_posts.map((p) => p.slice()) : null,
+        net_x: court.net_x != null ? court.net_x : null,
+      } : null,
+    };
+  }
+
+  function restoreIncompleteRemark(tool = state.canvasTool) {
+    state.drawingSession = null;
+    state.hoverPoint = null;
+    const backup = state.remarkBackup;
+    if (tool === 'table4' && state.tablePolygon.length < 4) {
+      if (backup && backup.kind === 'table4') {
+        state.tablePolygon = backup.polygon.length === 4 ? backup.polygon.map((p) => p.slice()) : [];
+        state.manualCourtRoi = backup.manualCourtRoi ? backup.manualCourtRoi.slice() : null;
+        if (backup.courtFields && state.previewData && state.previewData.court) {
+          state.previewData.court.table_polygon = backup.courtFields.table_polygon
+            ? backup.courtFields.table_polygon.map((p) => p.slice())
+            : null;
+          state.previewData.court.table_bbox = backup.courtFields.table_bbox
+            ? backup.courtFields.table_bbox.slice()
+            : null;
+        }
+      } else {
+        state.tablePolygon = [];
+      }
+    } else if (tool === 'net4' && state.netPolygon.length < 4) {
+      if (backup && backup.kind === 'net4') {
+        state.netPolygon = backup.polygon.length === 4 ? backup.polygon.map((p) => p.slice()) : [];
+        state.manualTable = { ...backup.manualTable };
+        if (backup.courtFields && state.previewData && state.previewData.court) {
+          state.previewData.court.net_polygon = backup.courtFields.net_polygon
+            ? backup.courtFields.net_polygon.map((p) => p.slice())
+            : null;
+          state.previewData.court.net_line = backup.courtFields.net_line
+            ? backup.courtFields.net_line.map((p) => p.slice())
+            : null;
+          state.previewData.court.net_posts = backup.courtFields.net_posts
+            ? backup.courtFields.net_posts.map((p) => p.slice())
+            : null;
+          state.previewData.court.net_x = backup.courtFields.net_x;
+        }
+      } else {
+        state.netPolygon = [];
+      }
+    }
+    state.remarkBackup = null;
+  }
+
+  function cancelActiveCalibrationTool() {
+    restoreIncompleteRemark(state.canvasTool);
+    setCanvasTool('select');
+  }
+
+  function clearTableOnly(silent = false) {
+    invalidatePendingPreview();
+    if (state.remarkBackup && state.remarkBackup.kind === 'table4') {
+      state.remarkBackup = null;
+    }
+    state.tablePolygon = [];
+    state.manualCourtRoi = null;
+    if (state.previewData && state.previewData.court) {
+      state.previewData.court.table_polygon = null;
+      state.previewData.court.table_bbox = null;
+    }
+    if (state.drawingSession && (state.drawingSession.kind === 'table4' || state.drawingSession.kind === 'roi')) {
+      state.drawingSession = null;
+    }
+    if (state.canvasTool === 'table4') {
+      setCanvasTool('select');
+    } else {
+      updateActionButtonsState();
+      renderCalibrationSvg();
+    }
+    if (!silent) showToast('已清除球桌标定（保留球网与球员）', 'info');
+  }
+
+  function clearNetOnly(silent = false) {
+    invalidatePendingPreview();
+    if (state.remarkBackup && state.remarkBackup.kind === 'net4') {
+      state.remarkBackup = null;
+    }
+    state.netPolygon = [];
+    state.manualTable = { net_x: null, net_top_y: null, table_y: null };
+    if (state.previewData && state.previewData.court) {
+      state.previewData.court.net_polygon = null;
+      state.previewData.court.net_line = null;
+      state.previewData.court.net_posts = null;
+      state.previewData.court.net_x = null;
+    }
+    if (state.drawingSession && (state.drawingSession.kind === 'net4' || state.drawingSession.kind === 'net')) {
+      state.drawingSession = null;
+    }
+    if (state.canvasTool === 'net4') {
+      setCanvasTool('select');
+    } else {
+      updateActionButtonsState();
+      renderCalibrationSvg();
+    }
+    if (!silent) showToast('已清除球网标定（保留球桌与球员）', 'info');
+  }
+
+  function clearCropOnly(silent = false) {
+    invalidatePendingPreview();
+    state.cropRect = null;
+    state.cropFocus = false;
+    if (dom.cropFocusToggle) dom.cropFocusToggle.checked = false;
+    dom.viewportStage.classList.remove('crop-focus');
+    if (state.drawingSession && (state.drawingSession.kind === 'crop' || state.drawingSession.kind === 'edit-crop' || state.drawingSession.kind === 'move-crop')) {
+      state.drawingSession = null;
+    }
+    if (state.canvasTool === 'crop') {
+      setCanvasTool('select');
+    } else {
+      updateActionButtonsState();
+      renderCalibrationSvg();
+    }
+    if (!silent) showToast('已清除画布裁剪框（保留台网与球员）', 'info');
+  }
+
+  function undoLastCalibrationPoint() {
+    invalidatePendingPreview();
+    if (state.drawingSession && (state.drawingSession.kind === 'table4' || state.drawingSession.kind === 'net4')) {
+      state.drawingSession = null;
+      updateModeHint();
+      updateActionButtonsState();
+      renderCalibrationSvg();
+      return;
+    }
+    if (state.canvasTool === 'table4') {
+      if (state.tablePolygon.length > 0) {
+        state.tablePolygon.pop();
+        updateModeHint();
+        updateActionButtonsState();
+        renderCalibrationSvg();
+      }
+      return;
+    }
+    if (state.canvasTool === 'net4') {
+      if (state.netPolygon.length > 0) {
+        state.netPolygon.pop();
+        updateModeHint();
+        updateActionButtonsState();
+        renderCalibrationSvg();
+      }
+      return;
+    }
+    const target = (state.lastEditedPolygon === 'net' && state.netPolygon.length > 0)
+      ? 'net'
+      : (state.tablePolygon.length > 0 ? 'table' : (state.netPolygon.length > 0 ? 'net' : null));
+    if (target === 'table') {
+      state.remarkBackup = snapshotRemarkBackup('table4');
+      state.tablePolygon.pop();
+      state.hoverPoint = null;
+      setCanvasTool('table4');
+    } else if (target === 'net') {
+      state.remarkBackup = snapshotRemarkBackup('net4');
+      state.netPolygon.pop();
+      state.hoverPoint = null;
+      setCanvasTool('net4');
+    }
+  }
+
   function bindCalibrationInteractions() {
-    dom.canvasToolMode.addEventListener('click', (e) => {
-      const btn = e.target.closest('.mini-seg');
-      if (!btn) return;
-      setCanvasTool(btn.dataset.tool);
+    // 球桌 / 球网 / 球员 / 裁剪各自独立控制
+    dom.btnRemarkTable.addEventListener('click', () => {
+      if (!state.video) return;
+      invalidatePendingPreview();
+      if (state.canvasTool === 'table4') {
+        cancelActiveCalibrationTool();
+        return;
+      }
+      if (state.canvasTool === 'net4') {
+        restoreIncompleteRemark('net4');
+      }
+      state.remarkBackup = snapshotRemarkBackup('table4');
+      state.tablePolygon = [];
+      state.manualCourtRoi = null;
+      if (state.previewData && state.previewData.court) {
+        state.previewData.court.table_polygon = null;
+        state.previewData.court.table_bbox = null;
+      }
+      state.drawingSession = null;
+      state.hoverPoint = null;
+      setCanvasTool('table4');
     });
+    dom.btnClearTable.addEventListener('click', () => clearTableOnly(false));
+
+    dom.btnRemarkNet.addEventListener('click', () => {
+      if (!state.video) return;
+      invalidatePendingPreview();
+      if (state.canvasTool === 'net4') {
+        cancelActiveCalibrationTool();
+        return;
+      }
+      if (state.canvasTool === 'table4') {
+        restoreIncompleteRemark('table4');
+      }
+      state.remarkBackup = snapshotRemarkBackup('net4');
+      state.netPolygon = [];
+      state.manualTable = { net_x: null, net_top_y: null, table_y: null };
+      if (state.previewData && state.previewData.court) {
+        state.previewData.court.net_polygon = null;
+        state.previewData.court.net_line = null;
+        state.previewData.court.net_posts = null;
+        state.previewData.court.net_x = null;
+      }
+      state.drawingSession = null;
+      state.hoverPoint = null;
+      setCanvasTool('net4');
+    });
+    dom.btnClearNet.addEventListener('click', () => clearNetOnly(false));
+
+    dom.btnRedetectPlayers.addEventListener('click', () => {
+      requestFramePreview({ useApi: false, scope: 'players' });
+    });
+
+    dom.btnCropTool.addEventListener('click', () => {
+      if (!state.video) return;
+      invalidatePendingPreview();
+      if (state.canvasTool === 'crop') {
+        cancelActiveCalibrationTool();
+        return;
+      }
+      if (state.canvasTool === 'table4' || state.canvasTool === 'net4') {
+        restoreIncompleteRemark(state.canvasTool);
+      }
+      state.drawingSession = null;
+      setCanvasTool('crop');
+    });
+    dom.btnClearCrop.addEventListener('click', () => clearCropOnly(false));
 
     dom.playerLockPills.addEventListener('click', (e) => {
       const chip = e.target.closest('.player-chip');
@@ -1287,29 +1747,48 @@
     });
 
     dom.calibrationSvg.addEventListener('click', (e) => {
+      if (state.suppressNextSvgClick) {
+        state.suppressNextSvgClick = false;
+        return;
+      }
       if (state.canvasTool !== 'select') return;
+      if (e.target.closest && (e.target.closest('.manual-point-handle') || e.target.closest('.crop-handle'))) return;
       const group = e.target.closest('.svg-player-group');
       if (!group) return;
       e.stopPropagation();
       togglePlayerLock(Number(group.dataset.playerId));
     });
 
-    dom.calibrationSvg.addEventListener('pointerdown', (e) => {
-      if (!state.video) return;
-      e.preventDefault();
-      const [x, y] = clientToVideoCoords(e.clientX, e.clientY);
-      if (dom.calibrationSvg.setPointerCapture) {
-        try { dom.calibrationSvg.setPointerCapture(e.pointerId); } catch {}
+    dom.calibrationSvg.addEventListener('contextmenu', (e) => {
+      if (state.canvasTool === 'table4' || state.canvasTool === 'net4') {
+        e.preventDefault();
+        undoLastCalibrationPoint();
       }
+    });
+
+    dom.calibrationSvg.addEventListener('pointerdown', (e) => {
+      if (!state.video || e.button !== 0) return;
+      const [x, y] = clientToVideoCoords(e.clientX, e.clientY);
       const pointHandle = e.target.closest ? e.target.closest('.manual-point-handle') : null;
-      if (pointHandle) {
-        state.drawingSession = {
-          kind: 'edit-point',
-          polygon: pointHandle.dataset.polygon,
-          index: Number(pointHandle.dataset.index),
-        };
+      const cropHandle = e.target.closest ? e.target.closest('.crop-handle') : null;
+      let started = false;
+
+      if (state.canvasTool === 'select') {
+        if (pointHandle) {
+          state.drawingSession = {
+            kind: 'edit-point',
+            polygon: pointHandle.dataset.polygon,
+            index: Number(pointHandle.dataset.index),
+          };
+          started = true;
+        } else if (cropHandle && state.cropRect) {
+          state.drawingSession = { kind: 'edit-crop', handle: Number(cropHandle.dataset.cropHandle) };
+          started = true;
+        } else {
+          // 默认态点选人物框交由 click 事件处理，避免 setPointerCapture 吞掉点击
+          return;
+        }
       } else if (state.canvasTool === 'crop') {
-        const cropHandle = e.target.closest ? e.target.closest('.crop-handle') : null;
         if (cropHandle && state.cropRect) {
           state.drawingSession = { kind: 'edit-crop', handle: Number(cropHandle.dataset.cropHandle) };
         } else if (e.target.closest && e.target.closest('.crop-rect') && state.cropRect) {
@@ -1317,13 +1796,19 @@
         } else {
           state.drawingSession = { kind: 'crop', startX: x, startY: y, rect: [x, y, x + 2, y + 2] };
         }
+        started = true;
       } else if (state.canvasTool === 'table4' || state.canvasTool === 'net4') {
         const key = state.canvasTool === 'table4' ? 'tablePolygon' : 'netPolygon';
         if (state[key].length >= 4) state[key] = [];
-        state.drawingSession = { kind: state.canvasTool, points: state[key].slice(0, 4) };
-        state.drawingSession.points.push([x, y]);
+        state.hoverPoint = [x, y];
+        state.drawingSession = {
+          kind: state.canvasTool,
+          points: [...state[key].map((p) => p.slice()), [x, y]],
+        };
+        started = true;
       } else if (state.canvasTool === 'roi') {
         state.drawingSession = { kind: 'roi', startX: x, startY: y, rect: [x, y, x + 2, y + 2] };
+        started = true;
       } else if (state.canvasTool === 'net') {
         state.drawingSession = {
           kind: 'net',
@@ -1331,16 +1816,36 @@
           startY: y,
           table: { net_x: x, net_top_y: y, table_y: null },
         };
+        started = true;
       }
-      renderCalibrationSvg();
+
+      if (!started) return;
+      invalidatePendingPreview();
+      e.preventDefault();
+      e.stopPropagation();
+      if (dom.calibrationSvg.setPointerCapture) {
+        try { dom.calibrationSvg.setPointerCapture(e.pointerId); } catch {}
+      }
+      renderCalibrationSvg({ skipBounds: true, skipMeta: true });
     });
 
     dom.calibrationSvg.addEventListener('pointermove', (e) => {
-      if (!state.drawingSession) return;
+      if (!state.video) return;
       const [x, y] = clientToVideoCoords(e.clientX, e.clientY);
+
+      if (!state.drawingSession) {
+        if (state.canvasTool === 'table4' || state.canvasTool === 'net4') {
+          state.hoverPoint = [x, y];
+          renderCalibrationSvg({ skipBounds: true, skipMeta: true });
+        }
+        return;
+      }
+
       if (state.drawingSession.kind === 'edit-point') {
         const key = state.drawingSession.polygon === 'table' ? 'tablePolygon' : 'netPolygon';
-        if (state[key][state.drawingSession.index]) state[key][state.drawingSession.index] = [x, y];
+        if (state[key][state.drawingSession.index]) {
+          state[key][state.drawingSession.index] = [x, y];
+        }
       } else if (state.drawingSession.kind === 'edit-crop') {
         const rect = state.cropRect ? state.cropRect.slice() : null;
         if (rect) {
@@ -1367,7 +1872,11 @@
         const y2 = Math.max(state.drawingSession.startY, y);
         state.drawingSession.rect = [x1, y1, x2, y2];
       } else if (state.drawingSession.kind === 'table4' || state.drawingSession.kind === 'net4') {
-        // 四点标定使用点击落点，移动时仅刷新当前提示
+        const pts = state.drawingSession.points;
+        if (pts.length > 0) {
+          pts[pts.length - 1] = [x, y];
+        }
+        state.hoverPoint = [x, y];
       } else if (state.drawingSession.kind === 'roi') {
         const x1 = Math.min(state.drawingSession.startX, x);
         const y1 = Math.min(state.drawingSession.startY, y);
@@ -1382,19 +1891,46 @@
           table_y: Math.abs(dy) >= 8 ? Math.max(state.drawingSession.startY, y) : null,
         };
       }
-      renderCalibrationSvg();
+      renderCalibrationSvg({ skipBounds: true, skipMeta: true });
     });
 
-    const finishDrawing = () => {
+    dom.calibrationSvg.addEventListener('pointerleave', () => {
+      if (!state.drawingSession && state.hoverPoint) {
+        state.hoverPoint = null;
+        renderCalibrationSvg({ skipBounds: true, skipMeta: true });
+      }
+    });
+
+    const finishDrawing = (e, cancelled = false) => {
       if (!state.drawingSession) return;
       const sess = state.drawingSession;
       state.drawingSession = null;
+      if (e && e.pointerId != null && dom.calibrationSvg.releasePointerCapture) {
+        try { dom.calibrationSvg.releasePointerCapture(e.pointerId); } catch {}
+      }
+
+      if (cancelled) {
+        renderCalibrationSvg();
+        updateActionButtonsState();
+        return;
+      }
+
       if (sess.kind === 'edit-point') {
+        const key = sess.polygon === 'table' ? 'tablePolygon' : 'netPolygon';
+        const pt = state[key][sess.index];
+        if (pt) {
+          state[key][sess.index] = [Math.round(pt[0] * 10) / 10, Math.round(pt[1] * 10) / 10];
+        }
+        state.lastEditedPolygon = sess.polygon;
+        state.suppressNextSvgClick = true;
+        window.setTimeout(() => { state.suppressNextSvgClick = false; }, 0);
         renderCalibrationSvg();
-      } else if (sess.kind === 'edit-crop') {
+        updateActionButtonsState();
+      } else if (sess.kind === 'edit-crop' || sess.kind === 'move-crop') {
+        state.suppressNextSvgClick = true;
+        window.setTimeout(() => { state.suppressNextSvgClick = false; }, 0);
         renderCalibrationSvg();
-      } else if (sess.kind === 'move-crop') {
-        renderCalibrationSvg();
+        updateActionButtonsState();
       } else if (sess.kind === 'crop') {
         const rect = normalizeCropRectUi(sess.rect);
         if (rect && rect[2] - rect[0] >= 64 && rect[3] - rect[1] >= 64) {
@@ -1402,13 +1938,28 @@
           showToast('已更新裁剪画布范围', 'success');
         }
         renderCalibrationSvg();
+        updateActionButtonsState();
       } else if (sess.kind === 'table4' || sess.kind === 'net4') {
         const key = sess.kind === 'table4' ? 'tablePolygon' : 'netPolygon';
-        const points = sess.points.slice(0, 4).map((p) => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]);
+        const points = sess.points.slice(0, 4).map((p) => [
+          Math.round(p[0] * 10) / 10,
+          Math.round(p[1] * 10) / 10,
+        ]);
         state[key] = points;
-        if (points.length === 4) showToast(sess.kind === 'table4' ? '已完成四点球台标定' : '已完成四点球网标定', 'success');
-        renderCalibrationSvg();
-        setCanvasTool(points.length === 4 ? 'select' : sess.kind);
+        state.lastEditedPolygon = sess.kind === 'table4' ? 'table' : 'net';
+        if (points.length >= 4) {
+          state.hoverPoint = null;
+          state.remarkBackup = null;
+          showToast(
+            sess.kind === 'table4' ? '已完成四点球桌标定，可直接拖拽角点微调' : '已完成四点球网标定，可直接拖拽角点微调',
+            'success'
+          );
+          setCanvasTool('select');
+        } else {
+          updateModeHint();
+          updateActionButtonsState();
+          renderCalibrationSvg();
+        }
       } else if (sess.kind === 'roi') {
         const [x1, y1, x2, y2] = sess.rect;
         if (x2 - x1 >= 12 && y2 - y1 >= 12) {
@@ -1420,6 +1971,7 @@
           ];
           showToast('已更新手动球台 ROI 区域', 'success');
         }
+        setCanvasTool('select');
       } else if (sess.kind === 'net') {
         state.manualTable = {
           net_x: Math.round(sess.table.net_x * 10) / 10,
@@ -1427,31 +1979,39 @@
           table_y: sess.table.table_y != null ? Math.round(sess.table.table_y * 10) / 10 : null,
         };
         showToast('已更新手动球网标定位置', 'success');
+        setCanvasTool('select');
       }
-      setCanvasTool('select');
-      renderCalibrationSvg();
     };
 
-    dom.calibrationSvg.addEventListener('pointerup', finishDrawing);
-    dom.calibrationSvg.addEventListener('pointercancel', finishDrawing);
+    dom.calibrationSvg.addEventListener('pointerup', (e) => finishDrawing(e, false));
+    dom.calibrationSvg.addEventListener('pointercancel', (e) => finishDrawing(e, true));
 
     dom.clearManualCalBtn.addEventListener('click', () => {
+      invalidatePendingPreview();
       state.manualCourtRoi = null;
       state.manualTable = { net_x: null, net_top_y: null, table_y: null };
       state.tablePolygon = [];
       state.netPolygon = [];
       state.cropRect = null;
-      renderCalibrationSvg();
-      showToast('已清除手动球台与球网校正', 'info');
+      state.cropFocus = false;
+      state.drawingSession = null;
+      state.hoverPoint = null;
+      state.remarkBackup = null;
+      if (dom.cropFocusToggle) dom.cropFocusToggle.checked = false;
+      dom.viewportStage.classList.remove('crop-focus');
+      if (state.previewData && state.previewData.court) {
+        state.previewData.court.table_polygon = null;
+        state.previewData.court.table_bbox = null;
+        state.previewData.court.net_polygon = null;
+        state.previewData.court.net_line = null;
+        state.previewData.court.net_posts = null;
+        state.previewData.court.net_x = null;
+      }
+      setCanvasTool('select');
+      showToast('已重置全部球桌、球网与裁剪标定', 'info');
     });
 
-    dom.undoCalibrationPointBtn.addEventListener('click', () => {
-      if (state.canvasTool === 'table4' && state.tablePolygon.length) state.tablePolygon.pop();
-      else if (state.canvasTool === 'net4' && state.netPolygon.length) state.netPolygon.pop();
-      else if (state.drawingSession && (state.drawingSession.kind === 'table4' || state.drawingSession.kind === 'net4')) state.drawingSession.points.pop();
-      renderCalibrationSvg();
-      setCanvasTool(state.canvasTool);
-    });
+    dom.undoCalibrationPointBtn.addEventListener('click', undoLastCalibrationPoint);
 
     dom.cropPresets.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-crop-preset]');
@@ -1509,8 +2069,8 @@
       if (chip) restoreCalibrationKeyframe(Number(chip.dataset.keyframeIndex));
     });
 
-    dom.detectPreviewBtn.addEventListener('click', () => requestFramePreview(false));
-    dom.apiCalibrateBtn.addEventListener('click', () => requestFramePreview(true));
+    dom.detectPreviewBtn.addEventListener('click', () => requestFramePreview({ useApi: false, scope: 'all' }));
+    dom.apiCalibrateBtn.addEventListener('click', () => requestFramePreview({ useApi: true, scope: 'all' }));
 
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(() => syncSvgOverlayBounds());
@@ -1537,38 +2097,54 @@
     return matched ? matched.scene_id : 1;
   }
 
-  async function requestFramePreview(useApi) {
+  async function requestFramePreview(options = {}) {
     if (!state.video) return;
+    const opts = typeof options === 'boolean' ? { useApi: options, scope: 'all' } : (options || {});
+    const scope = opts.scope || 'all';
+    const isPlayersOnly = scope === 'players';
+    const useApi = !isPlayersOnly && Boolean(opts.useApi);
+
     if (useApi && !state.apiVisionSupported) {
       showToast('当前所选模型仅支持纯文本，无法执行 API 看图标定', 'warn');
       return;
     }
     dom.sourceVideo.pause();
+    if (state.canvasTool === 'table4' || state.canvasTool === 'net4') {
+      restoreIncompleteRemark(state.canvasTool);
+      setCanvasTool('select');
+    }
     const frameIndex = getCurrentSourceFrame();
     const timeSec = Number((dom.sourceVideo.currentTime || 0).toFixed(3));
     const sceneId = findSceneIdForFrame(frameIndex);
+    const reqSeq = ++state.previewRequestSeq;
+    const videoIdAtCall = state.video.video_id;
 
-    dom.detectPreviewBtn.disabled = true;
-    dom.apiCalibrateBtn.disabled = true;
-    dom.calibrationMetaText.textContent = useApi ? '正在调用 API 视觉标定当前帧...' : '正在识别当前帧台网与候选球员...';
+    state.previewLoading = true;
+    updateActionButtonsState();
+    dom.calibrationMetaText.textContent = isPlayersOnly
+      ? '正在重新识别当前帧球员（保留球桌与球网标定）...'
+      : (useApi ? '正在调用 API 视觉标定当前帧...' : '正在自动识别当前帧球桌、球网与球员...');
 
     try {
       const payload = {
         frame_index: frameIndex,
         time_sec: timeSec,
         scene_id: sceneId,
+        scope,
         start_sec: Number(state.trimStart.toFixed(3)),
         end_sec: Number(state.trimEnd.toFixed(3)),
-        use_api_calibration: Boolean(useApi),
-        court_roi: state.manualCourtRoi,
+        use_api_calibration: useApi,
+        court_roi: isPlayersOnly ? state.manualCourtRoi : null,
         crop_rect: state.cropRect,
-        table_polygon: state.tablePolygon.length === 4 ? state.tablePolygon : null,
-        net_polygon: state.netPolygon.length === 4 ? state.netPolygon : null,
-        table: {
-          net_x: state.manualTable.net_x,
-          net_top_y: state.manualTable.net_top_y,
-          table_y: state.manualTable.table_y,
-        },
+        table_polygon: isPlayersOnly && state.tablePolygon.length === 4 ? state.tablePolygon : null,
+        net_polygon: isPlayersOnly && state.netPolygon.length === 4 ? state.netPolygon : null,
+        table: isPlayersOnly
+          ? {
+              net_x: state.manualTable.net_x,
+              net_top_y: state.manualTable.net_top_y,
+              table_y: state.manualTable.table_y,
+            }
+          : { net_x: null, net_top_y: null, table_y: null },
         compute_config: {
           mode: state.computeMode,
           max_players: clamp(parseInt(dom.inputMaxPlayers.value, 10) || 2, 1, 4),
@@ -1577,36 +2153,92 @@
         api_key: dom.inputApiKey.value.trim(),
       };
 
-      const res = await apiJson(`/api/videos/${encodeURIComponent(state.video.video_id)}/preview`, {
+      const res = await apiJson(`/api/videos/${encodeURIComponent(videoIdAtCall)}/preview`, {
         method: 'POST',
         body: JSON.stringify(payload),
       });
 
-      state.previewData = res;
+      // 竞态防护：请求在途期间若发生手动标定、清除、切视频或更新请求，直接丢弃过期响应
+      if (reqSeq !== state.previewRequestSeq || !state.video || state.video.video_id !== videoIdAtCall) {
+        return;
+      }
+
       state.previewFrameIndex = res.frame_index != null ? res.frame_index : frameIndex;
-      if (res.court && Array.isArray(res.court.table_polygon) && res.court.table_polygon.length >= 4 && !state.tablePolygon.length) {
-        state.tablePolygon = res.court.table_polygon.slice(0, 4).map((p) => p.slice());
+
+      if (isPlayersOnly) {
+        // 仅刷新球员框与锁定状态，严格保留用户已调好的球桌与球网 4 点
+        const prevCourt = state.previewData && state.previewData.court ? state.previewData.court : null;
+        state.previewData = {
+          ...(state.previewData || {}),
+          ...res,
+          court: prevCourt || res.court || null,
+        };
+      } else {
+        // 一键全识别（本地或 API）：强制刷新当前帧球桌 4 点、球网 4 点与全部球员框
+        state.remarkBackup = null;
+        state.previewData = res;
+        state.manualCourtRoi = null;
+        state.manualTable = { net_x: null, net_top_y: null, table_y: null };
+        const court = res.court || null;
+        if (court && Array.isArray(court.table_polygon) && court.table_polygon.length >= 4) {
+          state.tablePolygon = court.table_polygon.slice(0, 4).map((p) => [Number(p[0]), Number(p[1])]);
+        } else if (court && Array.isArray(court.table_bbox) && court.table_bbox.length === 4) {
+          const [x1, y1, x2, y2] = court.table_bbox.map(Number);
+          state.tablePolygon = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+        } else {
+          state.tablePolygon = [];
+        }
+
+        if (court && Array.isArray(court.net_polygon) && court.net_polygon.length >= 4) {
+          state.netPolygon = court.net_polygon.slice(0, 4).map((p) => [Number(p[0]), Number(p[1])]);
+        } else if (court && Array.isArray(court.net_line) && court.net_line.length === 2) {
+          const [[nx1, ny1], [nx2, ny2]] = court.net_line;
+          const botY = court.table_y != null ? Number(court.table_y) : Math.max(Number(ny1), Number(ny2)) + 36;
+          state.netPolygon = [
+            [Number(nx1), Number(ny1)],
+            [Number(nx2), Number(ny2)],
+            [Number(nx2), botY],
+            [Number(nx1), botY],
+          ];
+        } else {
+          state.netPolygon = [];
+        }
       }
-      if (res.court && Array.isArray(res.court.net_polygon) && res.court.net_polygon.length >= 4 && !state.netPolygon.length) {
-        state.netPolygon = res.court.net_polygon.slice(0, 4).map((p) => p.slice());
-      }
+
       state.selectedPlayerIds.clear();
       if (Array.isArray(res.players)) {
         res.players.forEach((p) => state.selectedPlayerIds.add(p.player_id));
       }
-      renderCalibrationSvg();
+
+      if (!isPlayersOnly && (state.canvasTool === 'table4' || state.canvasTool === 'net4')) {
+        state.drawingSession = null;
+        state.hoverPoint = null;
+        setCanvasTool('select');
+      } else {
+        renderCalibrationSvg();
+      }
 
       if (res.notice) {
         showToast(res.notice, 'warn', 4500);
       } else {
         const count = Array.isArray(res.players) ? res.players.length : 0;
-        showToast(`当前帧标定完成：识别到 ${count} 位候选球员`, 'success');
+        if (isPlayersOnly) {
+          showToast(`球员重识完成：识别到 ${count} 位候选球员（已保留台网标定）`, 'success');
+        } else {
+          showToast(`当前帧识别完成：球桌 ${state.tablePolygon.length}/4 · 球网 ${state.netPolygon.length}/4 · ${count} 位球员`, 'success');
+        }
       }
     } catch (err) {
+      if (reqSeq !== state.previewRequestSeq || !state.video || state.video.video_id !== videoIdAtCall) {
+        return;
+      }
       dom.calibrationMetaText.textContent = `标定失败：${err.message}`;
-      showToast(`台网识别失败：${err.message}`, 'error');
+      showToast(`${isPlayersOnly ? '球员重识' : '台网识别'}失败：${err.message}`, 'error');
     } finally {
-      updateActionButtonsState();
+      if (reqSeq === state.previewRequestSeq) {
+        state.previewLoading = false;
+        updateActionButtonsState();
+      }
     }
   }
 
