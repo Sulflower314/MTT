@@ -820,19 +820,23 @@ def stable_sequences(history, fps, width, height, *, court=None, max_players=Non
 
 def preview_players(video_path, frame_index=None, *, time_sec=None, scene_id=1, frame_span=None,
                     config=None, table=None, backend="mediapipe", court=None, session=None,
+                    crop_rect=None, table_polygon=None, net_polygon=None,
                     **pose_options):
     """标注原片锚点上的候选人，并用所在镜头估计球台。"""
     from . import pose, video
     from .court import detect_court
+    from .models import normalize_crop_rect
 
     if time_sec is not None and (frame_index is not None or not isfinite(time_sec) or time_sec < 0):
         raise ValueError("请指定帧号或非负预览时间")
     if frame_index is not None and (type(frame_index) is not int or frame_index < 0):
         raise ValueError("预览帧号须为非负整数")
     config = config or ComputeConfig()
+    table_polygon = table_polygon if table_polygon else None
+    net_polygon = net_polygon if net_polygon else None
     if frame_index is None and time_sec is None:
         frame_index = frame_span.start_frame if frame_span else 0
-    if time_sec is None and frame_span is None and frame_index <= 2:
+    if time_sec is None and frame_span is None and frame_index <= 2 and crop_rect is None:
         with closing(video.read_video(video_path)) as frames:
             row = next(islice(frames, frame_index, None), None)
         if row is None:
@@ -840,15 +844,19 @@ def preview_players(video_path, frame_index=None, *, time_sec=None, scene_id=1, 
         _, seconds, image = row
     else:
         info = video.probe_video(video_path)
+        if crop_rect is not None:
+            crop_rect = normalize_crop_rect(crop_rect, info.width, info.height)
         if time_sec is not None:
             frame_index = int(time_sec * info.fps + 1e-9)
         if frame_span is not None and frame_index not in frame_span:
             raise ValueError("预览锚点不在所选机位内")
-        image = video.read_frame_at(video_path, frame_index=frame_index)
+        image = video.read_frame_at(video_path, frame_index=frame_index, crop_rect=crop_rect)
         seconds = frame_index / info.fps
     scope = dict(anchor_frame=frame_index, frame_span=frame_span) if frame_index or frame_span else {}
     if court is None:
-        court = detect_court(video_path, table=table, court_roi=config.court_roi, **scope)
+        court = detect_court(video_path, table=table, court_roi=config.court_roi,
+                             crop_rect=crop_rect, table_polygon=table_polygon,
+                             net_polygon=net_polygon, **scope)
     timestamp = round(seconds * 1000)
     gpu = (config.mode in ("gpu", "hybrid") and config.pose_device != "cpu"
            and not (session is not None and session.pose_fallback))

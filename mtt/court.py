@@ -48,7 +48,7 @@ def validate_polygon(points, name="多边形"):
 
 def fuse_polygons(polygons):
     """逐顶点中位数融合同一机位的有序四点标定。"""
-    valid = [validate_polygon(poly) for poly in polygons if poly]
+    valid = [validate_polygon(poly) for poly in polygons if poly and len(poly) == 4]
     if not valid:
         return ()
     return tuple(tuple(float(value) for value in np.median(np.asarray(valid)[:, index], axis=0))

@@ -1167,8 +1167,8 @@
       time_sec: time,
       scene_id: findSceneIdForFrame(frame),
       source,
-      table_polygon: state.tablePolygon.map((p) => p.slice()),
-      net_polygon: state.netPolygon.map((p) => p.slice()),
+      table_polygon: state.tablePolygon.length === 4 ? state.tablePolygon.map((p) => p.slice()) : [],
+      net_polygon: state.netPolygon.length === 4 ? state.netPolygon.map((p) => p.slice()) : [],
       selected_player_ids: Array.from(state.selectedPlayerIds).sort((a, b) => a - b),
       player_boxes: {},
       handedness: {},
@@ -1562,8 +1562,8 @@
         use_api_calibration: Boolean(useApi),
         court_roi: state.manualCourtRoi,
         crop_rect: state.cropRect,
-        table_polygon: state.tablePolygon,
-        net_polygon: state.netPolygon,
+        table_polygon: state.tablePolygon.length === 4 ? state.tablePolygon : null,
+        net_polygon: state.netPolygon.length === 4 ? state.netPolygon : null,
         table: {
           net_x: state.manualTable.net_x,
           net_top_y: state.manualTable.net_top_y,
@@ -1712,7 +1712,16 @@
       crop_rect: state.cropRect,
     };
     if (includeSelectedRallies) {
-      cfg.preview_sec = state.video ? Number((dom.sourceVideo.currentTime || state.trimStart).toFixed(3)) : null;
+      let pSec = null;
+      if (state.video) {
+        const fps = Number(state.video.fps) || 30;
+        const maxSec = Math.max(state.trimStart, state.trimEnd - 1 / fps);
+        const rawSec = dom.sourceVideo.currentTime || state.trimStart;
+        const inRangeKf = state.calibrationKeyframes.find((k) => k.time_sec >= state.trimStart && k.time_sec <= maxSec);
+        const chosenSec = (rawSec >= state.trimStart && rawSec <= maxSec) ? rawSec : (inRangeKf ? inRangeKf.time_sec : state.trimStart);
+        pSec = Number(clamp(chosenSec, state.trimStart, maxSec).toFixed(3));
+      }
+      cfg.preview_sec = pSec;
       cfg.selected_rallies = state.scanResult ? Array.from(state.selectedRallyIds).sort((a, b) => a - b) : null;
     }
     return cfg;
@@ -1731,8 +1740,8 @@
       selected_player_ids: selectedIds,
       preview_frame_index: state.previewFrameIndex != null ? state.previewFrameIndex : getCurrentSourceFrame(),
       crop_rect: state.cropRect,
-      table_polygon: state.tablePolygon,
-      net_polygon: state.netPolygon,
+      table_polygon: state.tablePolygon.length === 4 ? state.tablePolygon : null,
+      net_polygon: state.netPolygon.length === 4 ? state.netPolygon : null,
       calibration_keyframes: state.calibrationKeyframes,
       table: {
         net_x: state.manualTable.net_x,

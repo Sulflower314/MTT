@@ -379,10 +379,18 @@ def _is_realtime(scene):
     return scene.kind == "playing"
 
 
-def _keyframes_for_scene(keyframes, scene):
-    """返回属于机位的标定帧，未填写 scene_id 的帧沿用当前机位。"""
-    return [item for item in (keyframes or [])
-            if getattr(item, "scene_id", None) in (None, scene.scene_id)]
+def _keyframes_for_scene(keyframes, scene, total_scenes=1):
+    """返回属于该机位的标定帧；优先按真实帧号区间归属，单机位兜底兼容。"""
+    matched = []
+    for item in (keyframes or []):
+        f_idx = getattr(item, "frame_index", None)
+        if isinstance(f_idx, int) and scene.start_frame <= f_idx <= scene.end_frame:
+            matched.append(item)
+        elif total_scenes == 1 and getattr(item, "scene_id", None) in (None, scene.scene_id):
+            matched.append(item)
+        elif f_idx is None and getattr(item, "scene_id", None) in (None, scene.scene_id):
+            matched.append(item)
+    return matched
 
 
 def fuse_calibration_keyframes(keyframes, *, scene_id=None, moving=False):
@@ -393,6 +401,9 @@ def fuse_calibration_keyframes(keyframes, *, scene_id=None, moving=False):
 def _apply_keyframe_geometry(court, keyframes, scene, frame_index=None):
     if court is None or not keyframes:
         return court
+    import numpy as np
+    from .court import _ball_envelope, _bounds, _player_zones
+
     if scene.kind == "moving" and frame_index is not None:
         fused = keyframe_geometry_at(keyframes, frame_index, scene_id=scene.scene_id)
     else:
@@ -411,17 +422,30 @@ def _apply_keyframe_geometry(court, keyframes, scene, frame_index=None):
             except (AttributeError, TypeError):
                 pass
     polygon = fused.get("table_polygon")
-    if polygon:
-        xs, ys = zip(*polygon)
-        result.table_bbox = (min(xs), min(ys), max(xs), max(ys))
-        result.table_y = max(ys)
-        result.ball_envelope = (min(xs), min(ys), max(xs), max(ys))
     net = fused.get("net_polygon")
+    if (polygon or net) and any(getattr(k, "source", "") == "manual" for k in keyframes):
+        result.source = "manual"
+        result.confidence = max(float(result.confidence), 0.95)
+    if polygon:
+        quad = np.asarray(polygon, dtype=np.float32)
+        box = _bounds(quad)
+        result.table_bbox = tuple(map(float, box))
+        result.table_y = float(quad[:, 1].mean())
+        result.orientation = ("side" if np.linalg.norm(quad[1] - quad[0])
+                              >= np.linalg.norm(quad[3] - quad[0]) else "end")
     if net:
-        result.net_posts = (tuple(net[0]), tuple(net[3]))
+        result.net_posts = (tuple(map(float, net[0])), tuple(map(float, net[1])))
         result.net_x = sum(point[0] for point in net[:2]) / 2
         result.net_top_y = sum(point[1] for point in net[:2]) / 2
         result.table_y = sum(point[1] for point in net[2:]) / 2
+    if polygon and result.width and result.height:
+        quad = np.asarray(result.table_polygon, dtype=np.float32)
+        box = _bounds(quad)
+        w, h = result.width, result.height
+        zones = _player_zones(quad, result.orientation, w, h)
+        envelope = _ball_envelope(box, result.orientation, w, h, result.net_top_y, [], result.confidence)
+        result.player_zones = tuple(tuple(map(float, np.clip(z, 0, (w, h, w, h)))) for z in zones)
+        result.ball_envelope = tuple(map(float, np.clip(envelope, 0, (w, h, w, h))))
     return result
 
 
@@ -481,9 +505,10 @@ def _nearest_span(spans, frame):
 
 
 def _scene_calibration(path, scene, config, span, frame, prior_anchor, table, roi, scope, warnings,
-                       progress_callback=None):
+                       progress_callback=None, table_polygon=None, net_polygon=None):
     prior_court = prior_anchor.court if prior_anchor is not None else scene.court
-    manual_input = roi is not None or (table is not None and any(v is not None for v in vars(table).values()))
+    manual_input = (roi is not None or table_polygon is not None or net_polygon is not None
+                    or (table is not None and any(v is not None for v in vars(table).values())))
     manual = manual_input or (prior_court is not None and prior_court.source == "manual")
     anchor = prior_anchor
     if prior_anchor is not None and prior_court.source == "api_vision":
@@ -521,7 +546,8 @@ def _scene_calibration(path, scene, config, span, frame, prior_anchor, table, ro
             scene.stats["api_calibration"] = "local"
     if prior_court is not None and prior_court.source == "manual" and not manual_input:
         return prior_court, anchor, config
-    calibrated = detect_court(path, table=table, court_roi=roi, **scope)
+    calibrated = detect_court(path, table=table, court_roi=roi,
+                              table_polygon=table_polygon, net_polygon=net_polygon, **scope)
     if (not manual and prior_court is not None and calibrated.source == "fallback"
             and prior_court.confidence > calibrated.confidence):
         return prior_court, anchor, config
@@ -686,8 +712,12 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                   template="auto", *, compute_config=None, target_players="all",
                   enable_reid=False, track_ball=True, table=None, ball_detector_factory=None,
                   clip_config=None, scan_result=None, preview_anchor=None,
-                  calibration_keyframes=None,
+                  calibration_keyframes=None, table_polygon=None, net_polygon=None,
                   progress_callback=None, **pose_options) -> AnalysisReport:
+    from .court import validate_polygon
+
+    table_polygon = validate_polygon(table_polygon, "球台") if table_polygon else None
+    net_polygon = validate_polygon(net_polygon, "球网") if net_polygon else None
     if template not in ("auto", "forehand", "backhand"):
         raise ValueError("模板仅支持 auto、forehand 或 backhand")
     if reference_video is not None and template != "auto":
@@ -764,6 +794,8 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
             continue
         manual_roi = config.court_roi if scene is calibration_scene else None
         scene_table = table if scene is calibration_scene else None
+        scene_table_poly = table_polygon if scene is calibration_scene else None
+        scene_net_poly = net_polygon if scene is calibration_scene else None
         frame = (anchor_frame if scene is anchor_scene else
                  min(scene.end_frame - 1, max(scene.start_frame, scene.representative_frame)))
         scope = {} if legacy_selection and len(scenes) == 1 else dict(
@@ -772,9 +804,10 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
         with _timed(timings, "court"):
             scene.court, scene_anchors[scene.scene_id], config = _scene_calibration(
                 video_path, scene, config, kept, frame, preview_anchor if scene is anchor_scene else None,
-                scene_table, manual_roi, scope, warnings, progress_callback=emit)
+                scene_table, manual_roi, scope, warnings, progress_callback=emit,
+                table_polygon=scene_table_poly, net_polygon=scene_net_poly)
             scene.court = _apply_keyframe_geometry(
-                scene.court, _keyframes_for_scene(calibration_keyframes, scene), scene, frame)
+                scene.court, _keyframes_for_scene(calibration_keyframes, scene, len(scenes)), scene, frame)
             scene.court = apply_crop_to_court(scene.court, crop_rect)
             scene.has_table = scene.court.source != "fallback" and scene.court.table_bbox is not None
             scene.table_confidence = scene.court.confidence
@@ -801,7 +834,10 @@ def analyze_video(video_path, out_dir, reference_video=None, backend="mediapipe"
                         config=config, table=table, backend=backend, court=anchor_scene.court,
                         session=session, **preview_options)
         if preview_anchor is not None and set(config.preview_ids) - set(preview_anchor.ids):
-            raise ValueError("锚点没有所选球员编号，请重新预览并选择球员")
+            if calibration_keyframes:
+                config = replace(config, preview_ids=tuple(i for i in config.preview_ids if i in preview_anchor.ids))
+            else:
+                raise ValueError("锚点没有所选球员编号，请重新预览并选择球员")
         tracking_anchor = preview_anchor if preview_anchor is not None and preview_anchor.ids else None
         if tracking_anchor is None and preview_anchor is None and not config.preview_ids:
             tracking_anchor = next((scene_anchors[s.scene_id] for s in scenes

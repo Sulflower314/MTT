@@ -37,7 +37,7 @@ def _quad_value(value: Any, name: str) -> tuple[int, ...] | None:
 
 
 def _polygon_value(value: Any, name: str) -> list[tuple[float, float]] | None:
-    if value is None:
+    if value is None or (isinstance(value, (list, tuple)) and len(value) == 0):
         return None
     if not isinstance(value, (list, tuple)) or len(value) != 4:
         raise ValueError(f"{name} 必须包含 4 个点")
@@ -47,6 +47,38 @@ def _polygon_value(value: Any, name: str) -> list[tuple[float, float]] | None:
             raise ValueError(f"{name} 的点必须是 [x, y]")
         result.append((float(point[0]), float(point[1])))
     return result
+
+
+def _uncrop_court_and_players(court_data: dict[str, Any] | None, players: list[dict[str, Any]],
+                              crop_rect: tuple[int, ...] | None, width: int, height: int) -> None:
+    if crop_rect is None:
+        return
+    from ..models import normalize_crop_rect
+
+    norm = normalize_crop_rect(crop_rect, width, height)
+    if norm is None:
+        return
+    cx1, cy1, _, _ = norm
+    if court_data is not None:
+        for key in ("table_polygon", "net_polygon", "net_posts", "net_line"):
+            pts = court_data.get(key)
+            if isinstance(pts, list):
+                court_data[key] = [[float(p[0]) + cx1, float(p[1]) + cy1] for p in pts if len(p) >= 2]
+        for key in ("table_bbox", "ball_envelope"):
+            box = court_data.get(key)
+            if isinstance(box, list) and len(box) == 4:
+                court_data[key] = [float(box[0]) + cx1, float(box[1]) + cy1,
+                                   float(box[2]) + cx1, float(box[3]) + cy1]
+        if court_data.get("net_x") is not None:
+            court_data["net_x"] = float(court_data["net_x"]) + cx1
+        for key in ("net_top_y", "table_y"):
+            if court_data.get(key) is not None:
+                court_data[key] = float(court_data[key]) + cy1
+    for player in players:
+        box = player.get("bbox")
+        if isinstance(box, list) and len(box) == 4:
+            player["bbox"] = [float(box[0]) + cx1, float(box[1]) + cy1,
+                              float(box[2]) + cx1, float(box[3]) + cy1]
 
 
 class MTTWeb:
@@ -302,6 +334,8 @@ class MTTWeb:
                 players.append({"player_id": number, "bbox": list(map(float, box)),
                                 "handedness": getattr(anchor, "handedness", {}).get(number, "right"),
                                 "clothing_locked": number in getattr(anchor, "clothing", {})})
+            if not data.get("use_api_calibration"):
+                _uncrop_court_and_players(court_data, players, crop_rect, info.width, info.height)
             return JSONResponse({"frame_index": frame_index, "time_sec": frame_index / info.fps,
                                  "width": info.width, "height": info.height,
                                  "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None,
@@ -351,12 +385,31 @@ class MTTWeb:
                         kwargs.pop(key, None)
                     anchor = preview_players(path, frame_index, **kwargs)
                 court = getattr(anchor, "court", None)
+                court_dict = dataclass_to_dict(court) if court is not None else None
+                frame_players = [{"player_id": number, "bbox": list(map(float, box)),
+                                  "handedness": getattr(anchor, "handedness", {}).get(number, "right")}
+                                 for number, box in getattr(anchor, "boxes", {}).items()]
+                _uncrop_court_and_players(court_dict, frame_players, crop_rect, info.width, info.height)
                 frames.append({"frame_index": frame_index, "time_sec": frame_index / info.fps,
                                "scene_id": int(data.get("scene_id", 1)),
-                               "court": dataclass_to_dict(court) if court is not None else None,
-                               "players": [{"player_id": number, "bbox": list(map(float, box))}
-                                           for number, box in getattr(anchor, "boxes", {}).items()]})
+                               "court": court_dict,
+                               "players": frame_players})
+            keyframes = []
+            for entry in frames:
+                c = entry["court"] or {}
+                keyframes.append({
+                    "frame_index": entry["frame_index"],
+                    "time_sec": entry["time_sec"],
+                    "scene_id": entry["scene_id"],
+                    "source": "local",
+                    "table_polygon": c.get("table_polygon") or [],
+                    "net_polygon": c.get("net_polygon") or [],
+                    "selected_player_ids": [p["player_id"] for p in entry["players"]],
+                    "player_boxes": {str(p["player_id"]): p["bbox"] for p in entry["players"]},
+                    "handedness": {str(p["player_id"]): p.get("handedness", "right") for p in entry["players"]},
+                })
             return JSONResponse({"video_id": request.path_params["video_id"], "frames": frames,
+                                 "keyframes": keyframes,
                                  "crop_rect": list(map(int, crop_rect)) if crop_rect is not None else None})
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)

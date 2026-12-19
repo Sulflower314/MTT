@@ -141,7 +141,8 @@ def _safe_calibration_keyframes(value: Any) -> list[Any] | None:
         raw = {key: val for key, val in item.items() if key in allowed}
         for key in ("table_polygon", "net_polygon"):
             if raw.get(key) is not None:
-                raw[key] = [tuple(map(float, point)) for point in raw[key]]
+                pts = [tuple(map(float, point)) for point in raw[key]]
+                raw[key] = pts if len(pts) == 4 else []
         if raw.get("player_boxes") is not None:
             raw["player_boxes"] = {
                 int(pid): tuple(map(float, box)) for pid, box in raw["player_boxes"].items()
@@ -309,8 +310,9 @@ class JobManager:
                 if keyframes is not None:
                     kwargs["calibration_keyframes"] = keyframes
                 for name in ("table_polygon", "net_polygon"):
-                    if payload.get(name) is not None:
-                        kwargs[name] = [tuple(map(float, point)) for point in payload[name]]
+                    poly = payload.get(name)
+                    if isinstance(poly, (list, tuple)) and len(poly) == 4:
+                        kwargs[name] = [tuple(map(float, point)) for point in poly]
                 with api_key_scope(payload.get("api_key", "")):
                     try:
                         result = analyze_video(source, output, **kwargs)
